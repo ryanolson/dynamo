@@ -2746,7 +2746,6 @@ dependencies = [
  "dynamo-frontend-env",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
- "dynamo-lora",
  "dynamo-model-card-types",
  "dynamo-parsers",
  "dynamo-parsers-v2",
