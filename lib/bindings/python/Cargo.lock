@@ -2270,6 +2270,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dynamo-frontend-env"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "dynamo-truthy",
+ "tracing",
+]
+
+[[package]]
 name = "dynamo-frontend-protocols"
 version = "1.8.0"
 dependencies = [
@@ -2281,18 +2290,19 @@ dependencies = [
  "chrono",
  "derive_builder",
  "dynamo-admission",
+ "dynamo-error",
+ "dynamo-frontend-env",
  "dynamo-kv-hashing",
  "dynamo-kv-hints",
- "dynamo-lora",
- "dynamo-model-card",
+ "dynamo-model-card-types",
  "dynamo-parsers",
  "dynamo-parsers-v2",
  "dynamo-protocols 10.0.2",
  "dynamo-renderer",
  "dynamo-router-protocol",
- "dynamo-runtime",
  "dynamo-scheduler",
  "dynamo-tokenizers",
+ "dynamo-truthy",
  "futures",
  "half",
  "minijinja",
@@ -2738,6 +2748,7 @@ dependencies = [
  "dynamo-kv-indexer",
  "dynamo-kv-router",
  "dynamo-lora",
+ "dynamo-model-card-types",
  "dynamo-parsers",
  "dynamo-parsers-v2",
  "dynamo-renderer",
@@ -2749,7 +2760,6 @@ dependencies = [
  "dynamo-tokenizers",
  "either",
  "futures",
- "half",
  "hf-hub",
  "json-five",
  "libc",
@@ -2767,6 +2777,19 @@ dependencies = [
  "url",
  "utoipa 5.5.0",
  "uuid",
+ "validator",
+]
+
+[[package]]
+name = "dynamo-model-card-types"
+version = "1.8.0"
+dependencies = [
+ "anyhow",
+ "dynamo-parsers",
+ "dynamo-parsers-v2",
+ "half",
+ "serde",
+ "serde_json",
  "validator",
 ]
 
@@ -3156,6 +3179,7 @@ dependencies = [
  "derive-getters",
  "derive_builder",
  "dynamo-error",
+ "dynamo-frontend-env",
  "dynamo-metrics",
  "dynamo-truthy",
  "educe",
