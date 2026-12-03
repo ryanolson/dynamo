@@ -36,6 +36,7 @@ areas:
   - lib/preprocessor/src/
   - lib/preprocessor/src/tools/
   - lib/frontend-env/
+  - lib/model-card-types/
   - lib/frontend-protocols/
   - lib/frontend-protocols/src/lib.rs
   - lib/frontend-protocols/src/
@@ -44,8 +45,6 @@ areas:
   - lib/frontend-protocols/src/worker/
   - lib/frontend-protocols/src/openai.rs
   - lib/frontend-protocols/src/openai/
-  - lib/model-card/src/parser_family.rs
-  - lib/model-card/src/tensor_model.rs
   - lib/preprocessor/tests/test_reasoning_parser.rs
   - lib/preprocessor/tests/test_streaming_tool_parsers.rs
   - tests/frontend/
