@@ -103,7 +103,7 @@ velo = { version = "=0.21.0", default-features = false }
 
 # gdl's node traits, without its runtime, which takes velo from git rather
 # than the crates.io release above.
-gdl = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "7f9634972d00e9cf4d00ab4d2aab899b1445132c" }
+gdl = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "6db451a2fcf88039d049ccac9297989fc11dd3d1" }
 
 # External dependencies
 anyhow = { version = "1" }
