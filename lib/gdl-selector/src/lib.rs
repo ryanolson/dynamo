@@ -47,7 +47,7 @@ pub struct TwoTier {
 #[derive(gdl::Config)]
 pub struct TwoTierSettings {
     #[gdl(resource)]
-    cache: LatestEvents<KvSnapshot>,
+    pub cache: LatestEvents<KvSnapshot>,
 }
 
 impl Build for TwoTier {
