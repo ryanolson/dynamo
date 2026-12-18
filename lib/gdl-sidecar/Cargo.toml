@@ -9,6 +9,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+anyhow.workspace = true
 dynamo-backend-common.workspace = true
 dynamo-kv-events.workspace = true
 dynamo-kv-hashing.workspace = true

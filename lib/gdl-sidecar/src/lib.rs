@@ -7,6 +7,7 @@ mod cache;
 mod mocker;
 #[cfg(test)]
 mod tests;
+mod transfer;
 
 use std::num::NonZeroUsize;
 use std::sync::{
@@ -19,10 +20,10 @@ use dynamo_backend_common::{GenerateContext, KvEventSource, LLMEngine};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use dynamo_vllm::{GrpcEndpoint, VllmEngine, VllmEngineOptions};
 use futures::StreamExt;
-use gdl::{Build, Cx, Items, Sink};
+use gdl::{Build, Cx, Items, Sink, Unary};
 use gdl_cache::KvSnapshot;
-use gdl_messages::{EngineReply, EngineRequest};
-use gdl_routing::EventPublisher;
+use gdl_messages::{EngineReply, EngineRequest, MockerReply, MockerRequest};
+use gdl_routing::{EventPublisher, Lifecycle, UnaryClient};
 use tokio::sync::OnceCell;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -67,16 +68,18 @@ impl Build for Sidecar {
     }
 
     async fn ready(&self) -> gdl::Result<()> {
-        self.running.get_or_try_init(|| self.start()).await?;
+        self.running
+            .get_or_try_init(|| self.start(self.endpoint.as_deref()))
+            .await?;
         Ok(())
     }
 }
 
 impl Sidecar {
-    async fn start(&self) -> gdl::Result<Running> {
-        let mocker = if self.endpoint.is_none() {
+    async fn start(&self, endpoint: Option<&str>) -> gdl::Result<Running> {
+        let mocker = if endpoint.is_none() {
             Some(
-                mocker::Server::start(MAX_BLOCKS)
+                mocker::Server::start(MAX_BLOCKS, None)
                     .await
                     .map_err(node_error)?,
             )
@@ -85,10 +88,7 @@ impl Sidecar {
         };
         let address = match &mocker {
             Some(server) => server.address.as_str(),
-            None => self
-                .endpoint
-                .as_deref()
-                .expect("external endpoint was configured"),
+            None => endpoint.expect("external endpoint was configured"),
         };
         let endpoint = GrpcEndpoint::parse(address, "grpc_endpoint").map_err(node_error)?;
         let mut options = VllmEngineOptions::new(endpoint);
@@ -224,4 +224,127 @@ impl Drop for ActiveRequest {
 
 fn node_error(error: impl std::fmt::Display) -> gdl::Error {
     gdl::Error::node(error.to_string())
+}
+
+#[derive(gdl::Config, serde::Deserialize)]
+pub struct MockerConfig {}
+
+/// One server per managed worker. The unary interface is only for startup
+/// and rolling replacement. Inference stays on the native gRPC connection.
+#[derive(gdl::Node)]
+#[gdl(service = "mocker")]
+pub struct Mocker {
+    server: mocker::Server,
+    mirror: Arc<transfer::Mirror>,
+    importing: tokio::sync::Mutex<()>,
+}
+
+impl Build for Mocker {
+    type Config = MockerConfig;
+    type Metrics = ();
+
+    async fn build(_: MockerConfig, (): ()) -> gdl::Result<Self> {
+        let mirror = Arc::default();
+        let server = mocker::Server::start(MAX_BLOCKS, Some(Arc::clone(&mirror))).await?;
+        Ok(Self {
+            server,
+            mirror,
+            importing: Default::default(),
+        })
+    }
+}
+
+impl Unary for Mocker {
+    type Req = MockerRequest;
+    type Resp = MockerReply;
+
+    async fn call(&self, cx: &Cx, request: MockerRequest) -> gdl::Result<MockerReply> {
+        cx.check()?;
+        match request {
+            MockerRequest::GetEndpoint => Ok(MockerReply::Endpoint(self.server.address.clone())),
+            MockerRequest::Export => Ok(MockerReply::Exported(self.mirror.export()?)),
+            MockerRequest::Import { source, blocks } => {
+                let _guard = self.importing.try_lock().map_err(node_error)?;
+                tokio::select! {
+                    biased;
+                    error = cx.done() => Err(error),
+                    result = self.import(cx, &source, blocks) => result,
+                }
+            }
+        }
+    }
+}
+
+#[derive(gdl::Config)]
+pub struct ManagedSidecarConfig {
+    #[gdl(resource)]
+    pub cache: EventPublisher<KvSnapshot>,
+    #[gdl(resource, service = "mocker")]
+    pub mocker: UnaryClient<MockerRequest, MockerReply>,
+    #[gdl(resource, service = "relay")]
+    pub relay: UnaryClient<MockerRequest, MockerReply>,
+    #[gdl(graph, default = true)]
+    pub handoff: bool,
+}
+
+/// Place beside Mocker. Relay runs on the front and forwards imports to
+/// the selected replacement. Set handoff=false for the cold control.
+#[derive(gdl::Node)]
+pub struct ManagedSidecar {
+    inner: Sidecar,
+    mocker: UnaryClient<MockerRequest, MockerReply>,
+}
+
+impl Build for ManagedSidecar {
+    type Config = ManagedSidecarConfig;
+    type Metrics = ();
+
+    async fn build(config: ManagedSidecarConfig, (): ()) -> gdl::Result<Self> {
+        let ManagedSidecarConfig {
+            cache,
+            mocker,
+            relay,
+            handoff,
+        } = config;
+        if handoff {
+            let local = mocker.clone();
+            Lifecycle::current()?.on_leave("kv-handoff", move |leave| {
+                transfer::handoff(leave, local, relay)
+            })?;
+        }
+        let inner = Sidecar::build(
+            SidecarConfig {
+                grpc_endpoint: None,
+                cache,
+            },
+            (),
+        )
+        .await?;
+        Ok(Self { inner, mocker })
+    }
+
+    async fn ready(&self) -> gdl::Result<()> {
+        self.inner
+            .running
+            .get_or_try_init(|| async {
+                let cx = Cx::new().with_timeout(STARTUP_TIMEOUT);
+                let MockerReply::Endpoint(address) =
+                    self.mocker.call(&cx, MockerRequest::GetEndpoint).await?
+                else {
+                    return Err(gdl::Error::node("missing local mocker address"));
+                };
+                self.inner.start(Some(&address)).await
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+impl Sink for ManagedSidecar {
+    type Req = EngineRequest;
+    type Item = EngineReply;
+
+    async fn generate(&self, cx: Cx, request: EngineRequest) -> gdl::Result<Items<EngineReply>> {
+        self.inner.generate(cx, request).await
+    }
 }

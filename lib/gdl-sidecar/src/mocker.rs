@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
+use crate::transfer::{Mirror, Observed};
 use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_mocker::common::protocols::MockerConfig;
 use dynamo_vllm::proto::{control_server::ControlServer, inference_server::InferenceServer};
@@ -13,11 +16,12 @@ use crate::{BLOCK_SIZE, MODEL};
 
 pub(super) struct Server {
     pub address: String,
+    pub service: VllmMockerService,
     task: JoinHandle<()>,
 }
 
 impl Server {
-    pub async fn start(blocks: usize) -> gdl::Result<Self> {
+    pub async fn start(blocks: usize, mirror: Option<Arc<Mirror>>) -> gdl::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(crate::node_error)?;
@@ -30,12 +34,16 @@ impl Server {
         args.engine.num_gpu_blocks = blocks;
         args.engine.enable_prefix_caching = true;
         args.engine.speedup_ratio = 0.0;
-        let service = VllmMockerService::new(
+        let service = VllmMockerService::new_with_kv_sink(
             MockerServerConfig {
                 model: MODEL.into(),
                 ..Default::default()
             },
             args,
+            |zmq| match mirror {
+                Some(mirror) => Arc::new(Observed { mirror, zmq }),
+                None => Arc::new(zmq),
+            },
         )
         .map_err(crate::node_error)?;
         let (health, health_service) = tonic_health_v14::server::health_reporter();
@@ -45,6 +53,7 @@ impl Server {
         health
             .set_serving::<InferenceServer<VllmMockerService>>()
             .await;
+        let control = service.clone();
         let task = tokio::spawn(async move {
             let result = transport::Server::builder()
                 .add_service(ControlServer::new(service.clone()))
@@ -61,7 +70,11 @@ impl Server {
             }
         });
         tracing::info!(%address, model = MODEL, blocks, "Dynamite native vLLM mocker listening");
-        Ok(Self { address, task })
+        Ok(Self {
+            address,
+            task,
+            service: control,
+        })
     }
 }
 

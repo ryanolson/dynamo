@@ -9,7 +9,8 @@ use std::sync::Arc;
 
 use clap::ValueEnum;
 use dynamo_mocker::common::protocols::{
-    EngineType, KvEventPublishers, MockerConfig, OutputSignal, WorkerType,
+    DirectRequest, EngineType, KvEventPublishers, MockerConfig, OutputSignal, RawKvEventSink,
+    WorkerType,
 };
 use dynamo_mocker::live::{
     LiveEngine, LiveEngineConfig, LiveRequest, RequestOutputBuffering, stable_request_uuid,
@@ -85,6 +86,16 @@ pub struct VllmMockerService {
 
 impl VllmMockerService {
     pub fn new(config: MockerServerConfig, engine_args: MockerConfig) -> anyhow::Result<Self> {
+        Self::new_with_kv_sink(config, engine_args, |sink| Arc::new(sink))
+    }
+
+    /// Decorate the native KV publisher at the scheduler's event boundary.
+    /// The decorator must forward batches unchanged to keep ZMQ in sync.
+    pub fn new_with_kv_sink(
+        config: MockerServerConfig,
+        engine_args: MockerConfig,
+        decorate: impl FnOnce(ZmqKvEventSink) -> Arc<dyn RawKvEventSink>,
+    ) -> anyhow::Result<Self> {
         anyhow::ensure!(
             engine_args.backend == EngineType::Vllm,
             "Mocker engine_type must be vllm"
@@ -197,10 +208,7 @@ impl VllmMockerService {
             engine_args,
             DP_RANK,
             LiveEngineConfig {
-                kv_event_publishers: KvEventPublishers::new(
-                    None,
-                    sink.map(|sink| Arc::new(sink) as _),
-                ),
+                kv_event_publishers: KvEventPublishers::new(None, sink.map(decorate)),
                 ..Default::default()
             },
             RequestOutputBuffering::FullResponse,
@@ -213,6 +221,35 @@ impl VllmMockerService {
             kv_event_sources: Arc::new(kv_event_sources),
             request_permits: Arc::new(Semaphore::new(max_concurrent_requests)),
         })
+    }
+
+    /// Activate a transferred full-block prefix through the native decode
+    /// handoff path. The live scheduler requires one output token. Discard it
+    /// here so it never becomes client output or part of a full cache block.
+    pub async fn import_prefix(&self, tokens: Vec<u32>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !tokens.is_empty()
+                && tokens
+                    .len()
+                    .is_multiple_of(self.server_info.kv_block_size as usize),
+            "expected complete KV blocks"
+        );
+        let mut decode = self
+            .engine
+            .submit_decode(DirectRequest {
+                tokens,
+                max_output_tokens: 1,
+                ..Default::default()
+            })
+            .await?;
+        anyhow::ensure!(
+            decode
+                .recv()
+                .await
+                .is_some_and(|output| output.completed && !output.rejected),
+            "destination did not complete the KV handoff"
+        );
+        Ok(())
     }
 
     pub fn config(&self) -> &MockerServerConfig {

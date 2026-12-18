@@ -137,7 +137,11 @@ fn request(tokens: Vec<u32>) -> EngineRequest {
     )
 }
 
-async fn native_mocker() -> (Sidecar, StateSubjects, EventStream<KvSnapshot>) {
+async fn state() -> (
+    EventPublisher<KvSnapshot>,
+    StateSubjects,
+    EventStream<KvSnapshot>,
+) {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let broker = Arc::new(MemoryBroker::default());
     let mut plane = StateSubjects::new(InstanceId::from_u128(1), Default::default(), None);
@@ -157,20 +161,24 @@ async fn native_mocker() -> (Sidecar, StateSubjects, EventStream<KvSnapshot>) {
         .await;
     plane.ready().await.unwrap();
     let ports = plane.ports("sidecar", &["cache"], &[]).await.unwrap();
-    let sidecar = Building::router("sidecar")
+    let publisher = Building::router("sidecar")
         .events(ports)
-        .scope(async {
-            Sidecar::build(
-                SidecarConfig {
-                    grpc_endpoint: None,
-                    cache: EventPublisher::current("cache").unwrap(),
-                },
-                (),
-            )
-            .await
-            .unwrap()
-        })
+        .scope(async { EventPublisher::current("cache").unwrap() })
         .await;
+    (publisher, plane, snapshots)
+}
+
+async fn native_mocker() -> (Sidecar, StateSubjects, EventStream<KvSnapshot>) {
+    let (cache, plane, snapshots) = state().await;
+    let sidecar = Sidecar::build(
+        SidecarConfig {
+            grpc_endpoint: None,
+            cache,
+        },
+        (),
+    )
+    .await
+    .unwrap();
     sidecar.ready().await.unwrap();
     (sidecar, plane, snapshots)
 }
@@ -347,4 +355,127 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
     let error = replies.next().await.unwrap().err().unwrap();
     assert_eq!(error.kind(), gdl::ErrorKind::Cancelled);
     assert_eq!(sidecar.active.load(Relaxed), 0);
+}
+
+async fn cached(
+    sink: &impl Sink<Req = EngineRequest, Item = EngineReply>,
+    tokens: Vec<u32>,
+) -> u32 {
+    let mut replies = sink.generate(Cx::new(), request(tokens)).await.unwrap();
+    while let Some(reply) = replies.next().await {
+        let output = reply.unwrap().0;
+        if output.finish_reason.is_some() {
+            return output
+                .completion_usage
+                .unwrap()
+                .prompt_tokens_details
+                .and_then(|details| details.cached_tokens)
+                .unwrap_or(0);
+        }
+    }
+    panic!("no terminal engine usage")
+}
+
+#[tokio::test]
+async fn drained_worker_transfers_shared_prefixes_before_replacement_chat() {
+    use gdl_routing::{
+        __runtime::LeaveParts, Fence, Handoff, Leave, LeaveCause, Lifecycle, Routing, UnaryClient,
+    };
+    use tokio::sync::watch;
+    use tokio::time::{Instant, timeout};
+
+    let a = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+    let c = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+    let build = |mocker, relay, handoff| async move {
+        let (cache, plane, snapshots) = state().await;
+        let hooks = Lifecycle::new();
+        let sink = Building::router("sidecar")
+            .lifecycle(hooks.clone())
+            .scope(async {
+                ManagedSidecar::build(
+                    ManagedSidecarConfig {
+                        cache,
+                        mocker: UnaryClient::local(mocker),
+                        relay: UnaryClient::local(relay),
+                        handoff,
+                    },
+                    (),
+                )
+                .await
+                .unwrap()
+            })
+            .await;
+        sink.ready().await.unwrap();
+        (sink, hooks.close(), plane, snapshots)
+    };
+    // A local client stands in for the front relay's selection of C.
+    let (a, hooks, _a_plane, _) = build(a, c.clone(), true).await;
+    let (c, disabled, _c_plane, mut snapshots) = build(c.clone(), c, false).await;
+    assert!(disabled.is_empty());
+    let (b, _b_plane, _) = native_mocker().await;
+    let branch = |id| [vec![11; 16], vec![id; 16], vec![17]].concat();
+    assert_eq!(cached(&a, branch(12)).await, 0);
+    assert_eq!(cached(&a, branch(13)).await, 16);
+    assert_eq!(cached(&a, branch(12)).await, 32);
+    assert_eq!(cached(&b, branch(12)).await, 0);
+    assert_eq!(cached(&b, branch(12)).await, 32);
+
+    let [hook] = hooks.try_into().ok().unwrap();
+    let (drain, drained) = watch::channel(false);
+    let mut leaving = hook.start(Leave::new(LeaveParts {
+        operation: None,
+        cause: LeaveCause::Stop,
+        external: false,
+        routing: watch::channel(Routing::Confirmed).1,
+        drained,
+        deadline: Instant::now() + Duration::from_secs(10),
+        cx: Cx::new().with_timeout(Duration::from_secs(10)),
+        fence: Fence::new(InstanceId::from_u128(1), None),
+    }));
+    assert!(futures::poll!(&mut leaving).is_pending());
+    assert!(
+        snapshots
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .value
+            .blocks
+            .is_empty()
+    );
+    drain.send(true).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(10), leaving).await.unwrap(),
+        Handoff::Done
+    );
+    drop(a);
+
+    // No inference on C until its own ZMQ stream has populated the GDL snapshot.
+    let image = timeout(Duration::from_secs(5), async {
+        loop {
+            let next = snapshots.next().await.unwrap().unwrap().value;
+            if next.blocks.len() == 3 {
+                break next;
+            }
+        }
+    })
+    .await
+    .expect("missing import stores at C");
+    assert!(image.complete);
+    let root = image
+        .blocks
+        .iter()
+        .find(|b| b.parent_hash.is_none())
+        .unwrap();
+    assert_eq!(
+        image
+            .blocks
+            .iter()
+            .filter(|b| b.parent_hash == Some(root.block_hash))
+            .count(),
+        2
+    );
+    assert_eq!(cached(&c, branch(12)).await, 32);
+    assert_eq!(cached(&c, branch(13)).await, 32);
+    assert_eq!(cached(&c, vec![44; 33]).await, 0);
 }

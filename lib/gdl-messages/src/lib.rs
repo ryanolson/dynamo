@@ -46,3 +46,36 @@ pub struct EngineRequest(pub PreprocessedRequest);
 #[serde(transparent)]
 #[gdl(codec = "msgpack")]
 pub struct EngineReply(pub LLMEngineOutput);
+
+/// A full device block from the CPU engine's native KV publisher.
+/// The opaque hash identifies a prefix, so siblings can share one parent.
+#[derive(Clone, Serialize, Deserialize, Eq, PartialEq)]
+pub struct ResidentBlock {
+    pub hash: u64,
+    pub parent: Option<u64>,
+    pub tokens: [u32; 16],
+}
+
+/// Private worker control traffic. Only Import crosses the front relay.
+#[derive(Clone, Serialize, Deserialize, gdl::Message)]
+#[gdl(codec = "msgpack")]
+pub enum MockerRequest {
+    GetEndpoint,
+    Export,
+    Import {
+        source: String,
+        blocks: Vec<ResidentBlock>,
+    },
+}
+
+#[derive(Clone, Serialize, Deserialize, gdl::Message)]
+#[gdl(codec = "msgpack")]
+pub enum MockerReply {
+    Endpoint(String),
+    Exported(Vec<ResidentBlock>),
+    /// Unique resident blocks and complete root-to-leaf paths after import.
+    Imported {
+        blocks: u32,
+        sequences: u32,
+    },
+}
