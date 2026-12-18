@@ -17,6 +17,8 @@ use crate::{MAX_BLOCKS, MODEL};
 pub(super) struct Server {
     pub address: String,
     pub service: VllmMockerService,
+    #[cfg(test)]
+    pub health: tonic_health_v14::server::HealthReporter,
     task: JoinHandle<()>,
 }
 
@@ -73,6 +75,8 @@ impl Server {
         tracing::info!(%address, model = MODEL, blocks = MAX_BLOCKS, block_size, "Dynamite native vLLM mocker listening");
         Ok(Self {
             address,
+            #[cfg(test)]
+            health,
             task,
             service: control,
         })

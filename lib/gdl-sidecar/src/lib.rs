@@ -19,12 +19,12 @@ use std::time::Duration;
 use dynamo_backend_common::{GenerateContext, KvEventSource, LLMEngine};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use dynamo_vllm::{GrpcEndpoint, VllmEngine, VllmEngineOptions};
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use gdl::{Build, Cx, Items, Sink, Unary};
 use gdl_cache::{DEFAULT_BLOCK_SIZE as BLOCK_SIZE, KvSnapshot, supported_block_size};
 use gdl_messages::{EngineReply, EngineRequest, MockerReply, MockerRequest};
 use gdl_routing::{EventPublisher, Lifecycle, UnaryClient};
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 const MODEL: &str = "dynamite";
@@ -46,11 +46,32 @@ pub struct Sidecar {
     cache: Arc<EventPublisher<KvSnapshot>>,
     active: Arc<AtomicU32>,
     running: OnceCell<Running>,
+    #[cfg(test)]
+    kv_endpoint: Option<String>,
 }
 
 struct Running {
     engine: Arc<VllmEngine>,
+    readiness: Option<watch::Receiver<bool>>,
     _shutdown: DropGuard,
+}
+
+impl Running {
+    // The native Control and Inference services can both be healthy while
+    // vLLM is paused. Older engines and our CPU mocker omit this extra watch.
+    fn check_serving(&self) -> gdl::Result<()> {
+        if let Some(error) = self.engine.engine_lost().now_or_never() {
+            return Err(node_error(error));
+        }
+        if self
+            .readiness
+            .as_ref()
+            .is_some_and(|ready| !*ready.borrow())
+        {
+            return Err(gdl::Error::node("vLLM is not accepting requests"));
+        }
+        Ok(())
+    }
 }
 
 impl Build for Sidecar {
@@ -63,14 +84,16 @@ impl Build for Sidecar {
             cache: Arc::new(config.cache),
             active: Arc::default(),
             running: OnceCell::new(),
+            #[cfg(test)]
+            kv_endpoint: None,
         })
     }
 
     async fn ready(&self) -> gdl::Result<()> {
         self.running
             .get_or_try_init(|| self.start(self.endpoint.as_deref()))
-            .await?;
-        Ok(())
+            .await?
+            .check_serving()
     }
 }
 
@@ -97,10 +120,7 @@ impl Sidecar {
         let (engine, _) = VllmEngine::connect(options).await.map_err(node_error)?;
         let engine = Arc::new(engine);
         let shutdown = CancellationToken::new();
-        let running = Running {
-            engine: Arc::clone(&engine),
-            _shutdown: shutdown.clone().drop_guard(),
-        };
+        let guard = shutdown.clone().drop_guard();
         // Own the native server through engine cleanup, including failed startup.
         tokio::spawn({
             let shutdown = shutdown.clone();
@@ -123,6 +143,17 @@ impl Sidecar {
                 config.served_model_name, llm.kv_cache_block_size
             )));
         }
+        let mut readiness = engine.readiness();
+        if let Some(ready) = &mut readiness {
+            tokio::select! {
+                biased;
+                error = engine.engine_lost() => return Err(node_error(error)),
+                result = tokio::time::timeout(STARTUP_TIMEOUT, ready.wait_for(|serving| *serving)) => {
+                    result.map_err(|_| gdl::Error::node("vLLM readiness timed out"))?
+                        .map_err(|_| gdl::Error::node("vLLM readiness watch ended"))?;
+                }
+            }
+        }
         let sources = tokio::time::timeout(STARTUP_TIMEOUT, engine.kv_event_sources())
             .await
             .map_err(node_error)?
@@ -140,7 +171,17 @@ impl Sidecar {
                 "expected one native ZMQ KV source for rank 0",
             ));
         };
+        // Fault injection after real discovery, before the ZMQ handshake.
+        #[cfg(test)]
+        let endpoint = self.kv_endpoint.as_deref().unwrap_or(endpoint);
         let subscription = cache::subscribe(endpoint, topic).await?;
+        // A pause or engine loss during KV discovery must not populate the cell.
+        let running = Running {
+            engine: Arc::clone(&engine),
+            readiness,
+            _shutdown: guard,
+        };
+        running.check_serving()?;
         tracing::info!(model = MODEL, block_size, %endpoint, %topic,
             "Dynamite sidecar subscribed to native rank 0 KV events");
         tokio::spawn(cache::observe(
@@ -165,6 +206,7 @@ impl Sink for Sidecar {
             .running
             .get()
             .ok_or_else(|| gdl::Error::node("sidecar is not ready"))?;
+        running.check_serving()?;
         // Multiple attempts can share a GDL request ID. Give each RPC a fresh engine ID.
         let context = Context::new(());
         tracing::trace!(gdl_request_id = %cx.id(), engine_request_id = %context.id(), "Dynamite request");
@@ -354,8 +396,8 @@ impl Build for ManagedSidecar {
                 };
                 self.inner.start(Some(&address)).await
             })
-            .await?;
-        Ok(())
+            .await?
+            .check_serving()
     }
 }
 
