@@ -1,0 +1,19 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gdl-messages"
+description = "Typed Dynamo chat and engine messages for GDL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+dynamo-frontend-protocols = { workspace = true }
+gdl = { workspace = true }
+serde = { workspace = true }
+
+[dev-dependencies]
+rmp-serde = { workspace = true }
+serde_json = { workspace = true }
