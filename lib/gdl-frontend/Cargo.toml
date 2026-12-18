@@ -1,0 +1,26 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gdl-frontend"
+description = "Dynamo's chat preprocessor and detokenizer as a GDL operator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow = { workspace = true }
+async-stream = { workspace = true }
+dynamo-frontend-protocols = { workspace = true }
+dynamo-model-card = { workspace = true }
+dynamo-pipeline = { workspace = true }
+dynamo-preprocessor = { workspace = true }
+futures = { workspace = true }
+gdl = { workspace = true }
+gdl-messages = { path = "../gdl-messages" }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

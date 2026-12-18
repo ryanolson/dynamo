@@ -6,6 +6,7 @@ members = [
     "lib/frontend/llm",
     "lib/frontend/protocols",
     "lib/gdl-cache",
+    "lib/gdl-frontend",
     "lib/gdl-messages",
     "lib/gdl-sidecar",
     "lib/model-card",
