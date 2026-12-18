@@ -4,12 +4,18 @@
 //! Best-effort copy of idle CPU mocker state. The source remains intact.
 //! Only full rank-zero device blocks are represented. A receipt measures
 //! residency at the destination publisher, before asynchronous ZMQ delivery.
+//! Each destination has one simulated 50 GiB/s link. Its serialized imports
+//! pay for fresh KV between reservation and activation. `transfer_ns` is the
+//! modeled payload time, excluding scheduling, control RPCs and ZMQ delivery.
+//! `transfer_wait_ns` measures time in the timers, including wakeup latency.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use dynamo_kv_events::{event::KvCacheEventData, residency::StorageTier};
-use dynamo_mocker::common::protocols::{RawKvEvent, RawKvEventSink};
+use dynamo_mocker::common::protocols::{KvTransferTimingMode, RawKvEvent, RawKvEventSink};
+use dynamo_mocker::common::utils::{prefill_handoff_transfer_timing, sleep_precise};
 use dynamo_mocker::services::zmq_events::ZmqKvEventSink;
 use gdl::{Cx, Error, Result};
 use gdl_messages::{MockerReply, MockerRequest, ResidentBlock};
@@ -17,6 +23,25 @@ use gdl_routing::{Handoff, Leave, LeaveCause, Trigger, TriggerOutcome, UnaryClie
 use tokio::time::Instant;
 
 use crate::{BLOCK_SIZE, MAX_BLOCKS, Mocker, node_error};
+
+// Synthetic Dynamite, one rank, full attention. Every token stores both
+// K and V in BF16 across 80 layers with 8 KV heads of width 128.
+pub(super) const KV_BYTES_PER_TOKEN: usize = 80 * 8 * 128 * 2 * 2;
+const BANDWIDTH_GIB_S: u64 = 50;
+
+fn transfer_delay(missing: usize) -> Duration {
+    // AISimulate takes decimal GB/s. The link rate here is binary GiB/s.
+    let timing = prefill_handoff_transfer_timing(
+        missing,
+        Some((BANDWIDTH_GIB_S << 30) as f64 / 1e9),
+        Some(KV_BYTES_PER_TOKEN),
+        KvTransferTimingMode::DestinationMissing,
+    );
+    let ms = timing
+        .delay_ms(missing)
+        .expect("positive fixed KV link rate");
+    Duration::from_secs_f64(ms / 1000.0)
+}
 
 type Image = BTreeMap<u64, ResidentBlock>;
 
@@ -117,6 +142,28 @@ fn paths(image: &Image) -> Vec<Vec<u64>> {
 }
 
 impl Mocker {
+    async fn move_prefix(&self, cx: &Cx, tokens: Vec<u32>) -> Result<(usize, Duration)> {
+        let mut waited = Duration::ZERO;
+        let elapsed = &mut waited;
+        let moved = self
+            .server
+            .service
+            .import_prefix_with_transfer(tokens, |missing| async move {
+                if missing != 0 {
+                    let delay = transfer_delay(missing);
+                    let start = std::time::Instant::now();
+                    sleep_precise(delay).await;
+                    *elapsed = start.elapsed();
+                }
+                // A ready timer can race the deadline. Check again before activation.
+                cx.check()?;
+                Ok(())
+            })
+            .await
+            .map_err(node_error)?;
+        Ok((moved, waited))
+    }
+
     pub(super) async fn import(
         &self,
         cx: &Cx,
@@ -132,14 +179,14 @@ impl Mocker {
             return Err(Error::node("duplicate KV block"));
         }
         let paths = paths(&image);
+        let mut transfer_tokens = 0;
+        let mut waited = Duration::ZERO;
         for path in &paths {
             cx.check()?;
             let tokens = path.iter().flat_map(|hash| image[hash].tokens).collect();
-            self.server
-                .service
-                .import_prefix(tokens)
-                .await
-                .map_err(node_error)?;
+            let (moved, elapsed) = self.move_prefix(cx, tokens).await?;
+            transfer_tokens += moved;
+            waited += elapsed;
         }
 
         // Recheck the whole set after the last activation. A later sequence
@@ -164,6 +211,12 @@ impl Mocker {
             source,
             exported,
             imported = blocks,
+            transfer_tokens,
+            transfer_bytes = transfer_tokens * KV_BYTES_PER_TOKEN,
+            transfer_ns = transfer_delay(transfer_tokens).as_nanos() as u64,
+            transfer_wait_ns = waited.as_nanos() as u64,
+            kv_bytes_per_token = KV_BYTES_PER_TOKEN,
+            bandwidth_gib_s = BANDWIDTH_GIB_S,
             sequences,
             phase = phase(cx),
             "Dynamite KV import"
@@ -300,6 +353,54 @@ mod tests {
             parent,
             tokens: [42; 16],
         }
+    }
+
+    #[test]
+    fn bf16_volume_uses_binary_gib_per_second() {
+        assert_eq!(KV_BYTES_PER_TOKEN, 320 * 1024);
+        assert_eq!(transfer_delay(0), Duration::ZERO);
+        assert_eq!(transfer_delay(256), Duration::from_nanos(1_562_500));
+        assert_eq!(transfer_delay(8192), Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn native_reservation_charges_only_missing_kv_before_activation() {
+        let c = Mocker::build(MockerConfig {}, ()).await.unwrap();
+        let cx = Cx::new();
+        let root = vec![11; 4096];
+        let start = std::time::Instant::now();
+        let (tokens, waited) = c.move_prefix(&cx, root.clone()).await.unwrap();
+        assert_eq!(tokens, 4096);
+        let elapsed = start.elapsed();
+        tracing::info!(?elapsed, ?waited, "Test 1.25 GiB KV transfer");
+        assert!(waited >= Duration::from_millis(25));
+        assert_eq!(c.mirror.export().unwrap().len(), 256);
+        assert_eq!(
+            c.move_prefix(&cx, root.clone()).await.unwrap(),
+            (0, Duration::ZERO)
+        );
+        let branch = [root, vec![12; 16]].concat();
+        let (tokens, waited) = c.move_prefix(&cx, branch).await.unwrap();
+        assert_eq!(tokens, 16);
+        assert!(waited >= Duration::from_nanos(97_656));
+        assert_eq!(c.mirror.export().unwrap().len(), 257);
+    }
+
+    #[tokio::test]
+    async fn failed_transfer_does_not_activate_destination_blocks() {
+        let c = Mocker::build(MockerConfig {}, ()).await.unwrap();
+        let root = vec![77; 32];
+        let result = c
+            .server
+            .service
+            .import_prefix_with_transfer(root.clone(), |missing| {
+                assert_eq!(missing, 32);
+                assert!(c.mirror.export().unwrap().is_empty());
+                async { anyhow::bail!("copy interrupted") }
+            })
+            .await;
+        assert_eq!(result.unwrap_err().to_string(), "copy interrupted");
+        assert_eq!(c.move_prefix(&Cx::new(), root).await.unwrap().0, 32);
     }
 
     #[test]

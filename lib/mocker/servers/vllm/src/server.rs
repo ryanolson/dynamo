@@ -8,12 +8,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use clap::ValueEnum;
+use dynamo_mocker::common::handoff::HandoffId;
 use dynamo_mocker::common::protocols::{
     DirectRequest, EngineType, KvEventPublishers, MockerConfig, OutputSignal, RawKvEventSink,
     WorkerType,
 };
 use dynamo_mocker::live::{
-    LiveEngine, LiveEngineConfig, LiveRequest, RequestOutputBuffering, stable_request_uuid,
+    LiveEngine, LiveEngineConfig, LiveHandoffEvent, LiveRequest, RequestOutputBuffering,
+    stable_request_uuid,
 };
 use dynamo_mocker::scheduler::MockerMetrics;
 use dynamo_mocker::services::zmq_events::ZmqKvEventSink;
@@ -227,6 +229,22 @@ impl VllmMockerService {
     /// handoff path. The live scheduler requires one output token. Discard it
     /// here so it never becomes client output or part of a full cache block.
     pub async fn import_prefix(&self, tokens: Vec<u32>) -> anyhow::Result<()> {
+        self.import_prefix_with_transfer(tokens, |_| std::future::ready(Ok(())))
+            .await?;
+        Ok(())
+    }
+
+    /// The scheduler pins the reusable prefix and reserves the missing blocks.
+    /// Wait for the caller's transfer before making their KV visible. Return
+    /// the scheduler's missing token count, including zero for a full hit.
+    pub async fn import_prefix_with_transfer<F>(
+        &self,
+        tokens: Vec<u32>,
+        transfer: impl FnOnce(usize) -> F,
+    ) -> anyhow::Result<usize>
+    where
+        F: Future<Output = anyhow::Result<()>>,
+    {
         anyhow::ensure!(
             !tokens.is_empty()
                 && tokens
@@ -234,14 +252,23 @@ impl VllmMockerService {
                     .is_multiple_of(self.server_info.kv_block_size as usize),
             "expected complete KV blocks"
         );
-        let mut decode = self
-            .engine
-            .submit_decode(DirectRequest {
-                tokens,
-                max_output_tokens: 1,
-                ..Default::default()
-            })
-            .await?;
+        // Dropping the live request also cancels a pending reservation.
+        let (registration, mut decode) = self.engine.prepare_request(DirectRequest {
+            tokens,
+            max_output_tokens: 1,
+            ..Default::default()
+        })?;
+        let (control, mut events) = self.engine.register_handoff(HandoffId::new())?;
+        control.reserve_destination(registration).await?;
+        let missing = tokio::select! {
+            _ = decode.recv() => anyhow::bail!("KV import ended before reservation"),
+            event = events.recv() => match event {
+                Some(LiveHandoffEvent::DestinationReserved { transferable_prompt_tokens }) => transferable_prompt_tokens,
+                _ => anyhow::bail!("missing KV destination reservation"),
+            }
+        };
+        transfer(missing).await?;
+        control.activate_destination().await?;
         anyhow::ensure!(
             decode
                 .recv()
@@ -249,7 +276,7 @@ impl VllmMockerService {
                 .is_some_and(|output| output.completed && !output.rejected),
             "destination did not complete the KV handoff"
         );
-        Ok(())
+        Ok(missing)
     }
 
     pub fn config(&self) -> &MockerServerConfig {

@@ -32,6 +32,7 @@ impl Server {
         let mut args = MockerConfig::default();
         args.engine.block_size = BLOCK_SIZE as usize;
         args.engine.num_gpu_blocks = blocks;
+        args.engine.kv_cache_bytes_per_token = Some(crate::transfer::KV_BYTES_PER_TOKEN);
         args.engine.enable_prefix_caching = true;
         args.engine.speedup_ratio = 0.0;
         let service = VllmMockerService::new_with_kv_sink(
