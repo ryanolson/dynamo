@@ -27,14 +27,13 @@ use dynamo_worker_selection::{
     },
 };
 use gdl::Build;
-use gdl_cache::KvSnapshot;
+use gdl_cache::{DEFAULT_BLOCK_SIZE as BLOCK_SIZE, KvSnapshot, supported_block_size};
 use gdl_messages::EngineRequest;
 use gdl_routing::{
     Choice, EventValue, Instance, InstanceId, Instances, LatestEvents, Request, Selector,
 };
 
 const MODEL: &str = "dynamite";
-const BLOCK_SIZE: u32 = 16;
 
 /// Select an engine using Dynamo's two-tier policy and each worker's latest cache state.
 pub struct TwoTier {
@@ -117,17 +116,26 @@ fn choose<'a>(
     let mut eligible: Vec<_> = instances
         .iter()
         .filter(|instance| !declined.contains(&instance.id()))
+        .map(|instance| (instance, latest(instance.id())))
         .collect();
     let candidates = eligible.len();
     if candidates == 0 {
         return Err(gdl::Error::routing("no eligible engine instances"));
     }
     // The policy breaks ties by row order. Rotate only after sorting by full instance ID.
-    eligible.sort_unstable_by_key(Instance::id);
+    eligible.sort_unstable_by_key(|(instance, _)| instance.id());
     eligible.rotate_left(turn % candidates);
 
-    let hashes = if model == MODEL {
-        compute_block_hash_for_seq(tokens, BLOCK_SIZE, Default::default())
+    // The policy uses one block size for every row in a pick. Keep routing
+    // by load if workers disagree, without mixing units or cache credit.
+    let mut sizes = eligible.iter().filter_map(|(_, snapshot)| {
+        let snapshot = snapshot.as_ref()?;
+        (snapshot.model == MODEL && supported_block_size(snapshot.block_size))
+            .then_some(snapshot.block_size)
+    });
+    let block_size = sizes.next().unwrap_or(BLOCK_SIZE);
+    let hashes = if model == MODEL && sizes.all(|size| size == block_size) {
+        compute_block_hash_for_seq(tokens, block_size, Default::default())
     } else {
         Vec::new()
     };
@@ -135,15 +143,17 @@ fn choose<'a>(
         eligible
             .iter()
             .enumerate()
-            .map(|(index, instance)| {
-                let snapshot = latest(instance.id());
+            .map(|(index, (_, snapshot))| {
                 Candidate {
                     // Row IDs stay local to this pick and keep all 128-bit instance IDs distinct.
                     worker: WorkerWithDpRank::from_worker_id(index as u64),
                     full_blocks_matched: snapshot
                         .as_ref()
                         .map_or(0, |snapshot| matched_blocks(snapshot, &hashes)),
-                    active: snapshot.map_or(0, |snapshot| snapshot.active_requests),
+                    block_size,
+                    active: snapshot
+                        .as_ref()
+                        .map_or(0, |snapshot| snapshot.active_requests),
                 }
             })
             .collect(),
@@ -151,7 +161,7 @@ fn choose<'a>(
     let hints = CallerHints::default();
     let request = WorkerSelectionRequest::new(
         request_info(None, tokens.len(), None, None, &hints),
-        BLOCK_SIZE,
+        block_size,
     );
     let selected = policy
         .lock()
@@ -159,7 +169,7 @@ fn choose<'a>(
         .select_rows(&request, &rows, None, None)
         .map_err(|err| gdl::Error::routing(err.to_string()))?;
     let row = selected.worker.worker_id as usize;
-    let instance = eligible[row];
+    let instance = eligible[row].0;
     let Candidate {
         full_blocks_matched,
         active,
@@ -175,7 +185,7 @@ fn choose<'a>(
 }
 
 fn matched_blocks(snapshot: &KvSnapshot, hashes: &[LocalBlockHash]) -> usize {
-    if hashes.is_empty() || snapshot.model != MODEL || snapshot.block_size != BLOCK_SIZE {
+    if hashes.is_empty() || snapshot.model != MODEL || !supported_block_size(snapshot.block_size) {
         return 0;
     }
 
@@ -229,6 +239,7 @@ impl CandidateRowSource for Rows {
 struct Candidate {
     worker: WorkerWithDpRank,
     full_blocks_matched: usize,
+    block_size: u32,
     active: u32,
 }
 
@@ -257,7 +268,7 @@ impl CandidateRank for Candidate {
         CandidateData {
             worker: self.worker,
             inputs,
-            raw_cached_tokens: (self.full_blocks_matched * BLOCK_SIZE as usize)
+            raw_cached_tokens: (self.full_blocks_matched * self.block_size as usize)
                 .try_into()
                 .unwrap_or(u32::MAX),
             cache: WorkerCacheData {

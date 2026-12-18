@@ -5,6 +5,14 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Physical KV block sizes supported by the Dynamite workers and selector.
+pub const DEFAULT_BLOCK_SIZE: u32 = 16;
+pub const LONG_BLOCK_SIZE: u32 = 1024;
+
+pub fn supported_block_size(size: u32) -> bool {
+    matches!(size, DEFAULT_BLOCK_SIZE | LONG_BLOCK_SIZE)
+}
+
 /// Latest full replacement for a worker's observed cache and request load.
 #[derive(Clone, Debug, Deserialize, Eq, gdl::Message, PartialEq, Serialize)]
 pub struct KvSnapshot {

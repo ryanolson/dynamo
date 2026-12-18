@@ -208,3 +208,13 @@ fn cold_ties_rotate_and_declined_workers_are_excluded() {
     );
     assert!(pick(0, &[first_id(), second_id()], None, None).is_err());
 }
+
+#[test]
+fn incompatible_profiles_receive_no_cache_credit() {
+    let short = snapshot(0, 3);
+    let long = KvSnapshot {
+        block_size: gdl_cache::LONG_BLOCK_SIZE,
+        ..snapshot(0, 0)
+    };
+    assert_eq!(pick(1, &[], Some(short), Some(long)).unwrap(), second_id());
+}

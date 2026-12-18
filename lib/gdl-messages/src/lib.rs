@@ -53,7 +53,8 @@ pub struct EngineReply(pub LLMEngineOutput);
 pub struct ResidentBlock {
     pub hash: u64,
     pub parent: Option<u64>,
-    pub tokens: [u32; 16],
+    /// Exactly one physical block. The destination validates the entire image before import.
+    pub tokens: Vec<u32>,
 }
 
 /// Private worker control traffic. Only Import crosses the front relay.

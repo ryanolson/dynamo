@@ -22,7 +22,7 @@ use gdl_messages::{MockerReply, MockerRequest, ResidentBlock};
 use gdl_routing::{Handoff, Leave, LeaveCause, Trigger, TriggerOutcome, UnaryClient};
 use tokio::time::Instant;
 
-use crate::{BLOCK_SIZE, MAX_BLOCKS, Mocker, node_error};
+use crate::{MAX_BLOCKS, Mocker, node_error};
 
 // Synthetic Dynamite, one rank, full attention. Every token stores both
 // K and V in BF16 across 80 layers with 8 KV heads of width 128.
@@ -45,13 +45,22 @@ fn transfer_delay(missing: usize) -> Duration {
 
 type Image = BTreeMap<u64, ResidentBlock>;
 
-#[derive(Default)]
-pub(super) struct Mirror(Mutex<Image>);
+pub(super) struct Mirror {
+    image: Mutex<Image>,
+    block_size: usize,
+}
 
 impl Mirror {
+    pub fn new(block_size: u32) -> Self {
+        Self {
+            image: Mutex::default(),
+            block_size: block_size as usize,
+        }
+    }
+
     pub fn export(&self) -> Result<Vec<ResidentBlock>> {
         Ok(self
-            .0
+            .image
             .lock()
             .map_err(node_error)?
             .values()
@@ -61,7 +70,7 @@ impl Mirror {
 
     fn apply(&self, events: &[RawKvEvent]) -> anyhow::Result<()> {
         let mut image = self
-            .0
+            .image
             .lock()
             .map_err(|_| anyhow::anyhow!("KV mirror poisoned"))?;
         for event in events {
@@ -72,6 +81,10 @@ impl Mirror {
                 KvCacheEventData::Stored(store) => {
                     let ids = event.block_token_ids.as_deref().unwrap_or_default();
                     anyhow::ensure!(ids.len() == store.blocks.len(), "missing block tokens");
+                    anyhow::ensure!(
+                        ids.iter().all(|tokens| tokens.len() == self.block_size),
+                        "invalid native KV block length"
+                    );
                     let mut parent = store.parent_hash.map(|hash| hash.0);
                     for (block, tokens) in store.blocks.iter().zip(ids) {
                         let hash = block.block_hash.0;
@@ -80,7 +93,7 @@ impl Mirror {
                             ResidentBlock {
                                 hash,
                                 parent,
-                                tokens: tokens.as_slice().try_into()?,
+                                tokens: tokens.to_vec(),
                             },
                         );
                         parent = Some(hash);
@@ -174,6 +187,14 @@ impl Mocker {
         if exported > MAX_BLOCKS {
             return Err(Error::node("oversized KV image"));
         }
+        if blocks
+            .iter()
+            .any(|b| b.tokens.len() != self.mirror.block_size)
+        {
+            return Err(Error::node(
+                "KV image block length differs from destination block size",
+            ));
+        }
         let image: Image = blocks.into_iter().map(|b| (b.hash, b)).collect();
         if image.len() != exported {
             return Err(Error::node("duplicate KV block"));
@@ -183,7 +204,10 @@ impl Mocker {
         let mut waited = Duration::ZERO;
         for path in &paths {
             cx.check()?;
-            let tokens = path.iter().flat_map(|hash| image[hash].tokens).collect();
+            let tokens = path
+                .iter()
+                .flat_map(|hash| image[hash].tokens.iter().copied())
+                .collect();
             let (moved, elapsed) = self.move_prefix(cx, tokens).await?;
             transfer_tokens += moved;
             waited += elapsed;
@@ -192,7 +216,7 @@ impl Mocker {
         // Recheck the whole set after the last activation. A later sequence
         // can evict an earlier one. Only count uninterrupted resident prefixes.
         cx.check()?;
-        let resident = self.mirror.0.lock().map_err(node_error)?;
+        let resident = self.mirror.image.lock().map_err(node_error)?;
         let mut covered = BTreeSet::new();
         let mut sequences = 0;
         for path in paths {
@@ -310,6 +334,7 @@ async fn transfer(cx: &Cx, source: &str, local: Client, relay: Client) -> Result
     if exported == 0 {
         return Ok(Handoff::Nothing);
     }
+    let block_size = blocks[0].tokens.len() as u64;
     let request = MockerRequest::Import {
         source: source.into(),
         blocks,
@@ -328,7 +353,7 @@ async fn transfer(cx: &Cx, source: &str, local: Client, relay: Client) -> Result
         phase = phase(cx),
         imported = moved,
         sequences,
-        lost_tokens = left * u64::from(BLOCK_SIZE),
+        lost_tokens = left * block_size,
         "Dynamite KV handoff"
     );
     Ok(if left == 0 {
@@ -351,7 +376,7 @@ mod tests {
         ResidentBlock {
             hash,
             parent,
-            tokens: [42; 16],
+            tokens: vec![42; 16],
         }
     }
 
@@ -365,7 +390,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_reservation_charges_only_missing_kv_before_activation() {
-        let c = Mocker::build(MockerConfig {}, ()).await.unwrap();
+        let c = Mocker::build(MockerConfig::default(), ()).await.unwrap();
         let cx = Cx::new();
         let root = vec![11; 4096];
         let start = std::time::Instant::now();
@@ -388,7 +413,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_transfer_does_not_activate_destination_blocks() {
-        let c = Mocker::build(MockerConfig {}, ()).await.unwrap();
+        let c = Mocker::build(MockerConfig::default(), ()).await.unwrap();
         let root = vec![77; 32];
         let result = c
             .server
@@ -424,9 +449,9 @@ mod tests {
 
     #[tokio::test]
     async fn orphan_is_reported_as_lost_and_never_installed_as_a_root() {
-        let a = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
-        a.mirror.0.lock().unwrap().insert(2, block(2, Some(1)));
-        let c = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+        let a = Arc::new(Mocker::build(MockerConfig::default(), ()).await.unwrap());
+        a.mirror.image.lock().unwrap().insert(2, block(2, Some(1)));
+        let c = Arc::new(Mocker::build(MockerConfig::default(), ()).await.unwrap());
         let result = transfer(&Cx::new(), "a", Client::local(a), Client::local(c.clone()))
             .await
             .unwrap();

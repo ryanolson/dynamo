@@ -21,14 +21,13 @@ use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use dynamo_vllm::{GrpcEndpoint, VllmEngine, VllmEngineOptions};
 use futures::StreamExt;
 use gdl::{Build, Cx, Items, Sink, Unary};
-use gdl_cache::KvSnapshot;
+use gdl_cache::{DEFAULT_BLOCK_SIZE as BLOCK_SIZE, KvSnapshot, supported_block_size};
 use gdl_messages::{EngineReply, EngineRequest, MockerReply, MockerRequest};
 use gdl_routing::{EventPublisher, Lifecycle, UnaryClient};
 use tokio::sync::OnceCell;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 const MODEL: &str = "dynamite";
-const BLOCK_SIZE: u32 = 16;
 const MAX_BLOCKS: usize = 512;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -79,7 +78,7 @@ impl Sidecar {
     async fn start(&self, endpoint: Option<&str>) -> gdl::Result<Running> {
         let mocker = if endpoint.is_none() {
             Some(
-                mocker::Server::start(MAX_BLOCKS, None)
+                mocker::Server::start(BLOCK_SIZE, None)
                     .await
                     .map_err(node_error)?,
             )
@@ -117,11 +116,10 @@ impl Sidecar {
 
         let config = engine.start(0).await.map_err(node_error)?;
         let llm = config.llm.unwrap_or_default();
-        if config.served_model_name.as_deref() != Some(MODEL)
-            || llm.kv_cache_block_size != Some(BLOCK_SIZE)
-        {
+        let block_size = llm.kv_cache_block_size.unwrap_or_default();
+        if config.served_model_name.as_deref() != Some(MODEL) || !supported_block_size(block_size) {
             return Err(gdl::Error::node(format!(
-                "expected {MODEL} with {BLOCK_SIZE}-token blocks, got {:?} with block size {:?}",
+                "expected {MODEL} with a supported KV block size, got {:?} with block size {:?}",
                 config.served_model_name, llm.kv_cache_block_size
             )));
         }
@@ -143,10 +141,11 @@ impl Sidecar {
             ));
         };
         let subscription = cache::subscribe(endpoint, topic).await?;
-        tracing::info!(model = MODEL, block_size = BLOCK_SIZE, %endpoint, %topic,
+        tracing::info!(model = MODEL, block_size, %endpoint, %topic,
             "Dynamite sidecar subscribed to native rank 0 KV events");
         tokio::spawn(cache::observe(
             subscription,
+            block_size,
             engine,
             shutdown,
             Arc::clone(&self.cache),
@@ -226,8 +225,13 @@ fn node_error(error: impl std::fmt::Display) -> gdl::Error {
     gdl::Error::node(error.to_string())
 }
 
-#[derive(gdl::Config, serde::Deserialize)]
-pub struct MockerConfig {}
+#[derive(Default, gdl::Config, serde::Deserialize)]
+pub struct MockerConfig {
+    /// Set `block_size = 1024` under `[node.Mocker]` on every worker for
+    /// long histories. Both profiles have 512 physical blocks. Default 16.
+    #[serde(default)]
+    pub block_size: Option<u32>,
+}
 
 /// One server per managed worker. The unary interface is only for startup
 /// and rolling replacement. Inference stays on the native gRPC connection.
@@ -243,9 +247,15 @@ impl Build for Mocker {
     type Config = MockerConfig;
     type Metrics = ();
 
-    async fn build(_: MockerConfig, (): ()) -> gdl::Result<Self> {
-        let mirror = Arc::default();
-        let server = mocker::Server::start(MAX_BLOCKS, Some(Arc::clone(&mirror))).await?;
+    async fn build(config: MockerConfig, (): ()) -> gdl::Result<Self> {
+        let block_size = config.block_size.unwrap_or(BLOCK_SIZE);
+        if !supported_block_size(block_size) {
+            return Err(gdl::Error::node(format!(
+                "unsupported Dynamite block_size {block_size}, expected 16 or 1024"
+            )));
+        }
+        let mirror = Arc::new(transfer::Mirror::new(block_size));
+        let server = mocker::Server::start(block_size, Some(Arc::clone(&mirror))).await?;
         Ok(Self {
             server,
             mirror,

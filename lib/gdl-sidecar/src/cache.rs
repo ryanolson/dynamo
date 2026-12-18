@@ -22,13 +22,13 @@ use gdl_routing::EventPublisher;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BLOCK_SIZE, MAX_BLOCKS, MODEL, STARTUP_TIMEOUT, node_error};
+use crate::{MAX_BLOCKS, MODEL, STARTUP_TIMEOUT, node_error};
 
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
 
-#[derive(Default)]
 pub(super) struct Cache {
+    block_size: u32,
     blocks: BTreeMap<u64, KvBlock>,
     complete: bool,
     sequence: Option<u64>,
@@ -44,10 +44,20 @@ struct Counts {
 }
 
 impl Cache {
+    pub(super) fn new(block_size: u32) -> Self {
+        Self {
+            block_size,
+            blocks: BTreeMap::new(),
+            complete: false,
+            sequence: None,
+            counts: Counts::default(),
+        }
+    }
+
     pub(super) fn snapshot(&self, active_requests: u32) -> KvSnapshot {
         KvSnapshot {
             model: MODEL.into(),
-            block_size: BLOCK_SIZE,
+            block_size: self.block_size,
             active_requests,
             complete: self.complete,
             blocks: self.blocks.values().cloned().collect(),
@@ -149,7 +159,7 @@ impl Cache {
                     .is_empty()
                 && block_mm_infos.iter().flatten().all(Option::is_none) =>
             {
-                if block_size != BLOCK_SIZE as usize
+                if block_size != self.block_size as usize
                     || block_hashes.len().checked_mul(block_size) != Some(token_ids.len())
                 {
                     self.invalidate();
@@ -160,7 +170,7 @@ impl Cache {
                     return;
                 }
                 let local_hashes =
-                    compute_block_hash_for_seq(&token_ids, BLOCK_SIZE, Default::default());
+                    compute_block_hash_for_seq(&token_ids, self.block_size, Default::default());
                 let mut parent_hash = parent_block_hash.map(BlockHashValue::into_u64);
                 self.store(
                     block_hashes
@@ -237,12 +247,13 @@ pub(super) async fn subscribe(
 
 pub(super) async fn observe(
     (mut socket, mut monitor): (SubSocket, tmq::pair::Pair),
+    block_size: u32,
     engine: Arc<VllmEngine>,
     shutdown: CancellationToken,
     publisher: Arc<EventPublisher<KvSnapshot>>,
     active: Arc<AtomicU32>,
 ) {
-    let mut cache = Cache::default();
+    let mut cache = Cache::new(block_size);
     let mut tick = interval(HEARTBEAT);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut logged = Counts::default();

@@ -18,7 +18,7 @@ use gdl_routing::InstanceId;
 
 #[test]
 fn cache_links_stores_evicts_and_invalidates_on_a_gap() {
-    let mut cache = Cache::default();
+    let mut cache = Cache::new(BLOCK_SIZE);
     let block = |block_hash, parent_hash| KvBlock {
         dp_rank: 0,
         block_hash,
@@ -50,7 +50,7 @@ fn cache_links_stores_evicts_and_invalidates_on_a_gap() {
 
 #[test]
 fn loss_discards_old_links_and_keeps_new_stores_incomplete() {
-    let mut cache = Cache::default();
+    let mut cache = Cache::new(BLOCK_SIZE);
     let block = |block_hash, parent_hash| KvBlock {
         dp_rank: 0,
         block_hash,
@@ -95,7 +95,7 @@ async fn kv_subscription_requires_handshake_before_ready() {
 
 #[test]
 fn cache_capacity_fits_the_gdl_frame_and_overflow_invalidates() {
-    let mut cache = Cache::default();
+    let mut cache = Cache::new(BLOCK_SIZE);
     assert!(cache.observe_sequence(0));
     cache.store(
         (u64::MAX - MAX_BLOCKS as u64..u64::MAX).map(|hash| KvBlock {
@@ -392,6 +392,7 @@ async fn prepare_twice_then_leave_copies_the_last_branch() {
 fn handoff_is_a_runtime_setting() {
     use gdl::{ConfigSchema, Configuration};
     assert!(ManagedSidecarConfig::graph_fields().is_empty());
+    assert!(MockerConfig::graph_fields().is_empty());
     type Settings = <ManagedSidecarConfig as Configuration>::Table;
     for value in ["{}", r#"{"handoff":false}"#, r#"{"handoff":true}"#] {
         serde_json::from_str::<Settings>(value).unwrap();
@@ -437,8 +438,8 @@ async fn rollover(prepare: bool) {
         }
     }
 
-    let a = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
-    let c = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+    let a = Arc::new(Mocker::build(MockerConfig::default(), ()).await.unwrap());
+    let c = Arc::new(Mocker::build(MockerConfig::default(), ()).await.unwrap());
     let relay = Arc::new(Relay {
         target: c.clone(),
         receipts: Mutex::default(),
@@ -593,4 +594,27 @@ async fn rollover(prepare: bool) {
     assert_eq!(cached(&c, branch(12)).await, 32);
     assert_eq!(cached(&c, branch(13)).await, 32);
     assert_eq!(cached(&c, vec![44; 33]).await, 0);
+}
+
+#[tokio::test]
+async fn unsupported_block_sizes_and_mixed_images_fail_before_activation() {
+    let config =
+        |size: u32| serde_json::from_value(serde_json::json!({"block_size": size})).unwrap();
+    for size in [0, 32, 2048] {
+        assert!(Mocker::build(config(size), ()).await.is_err());
+    }
+    let c = Mocker::build(config(1024), ()).await.unwrap();
+    for size in [0, 16, 1023, 1025] {
+        let block = |hash, len| gdl_messages::ResidentBlock {
+            hash,
+            parent: None,
+            tokens: vec![42; len],
+        };
+        let request = MockerRequest::Import {
+            source: "a".into(),
+            blocks: vec![block(1, 1024), block(2, size)],
+        };
+        assert!(c.call(&Cx::new(), request).await.is_err());
+        assert!(c.mirror.export().unwrap().is_empty());
+    }
 }

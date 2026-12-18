@@ -12,7 +12,7 @@ use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic_v14::transport;
 
-use crate::{BLOCK_SIZE, MODEL};
+use crate::{MAX_BLOCKS, MODEL};
 
 pub(super) struct Server {
     pub address: String,
@@ -21,7 +21,7 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub async fn start(blocks: usize, mirror: Option<Arc<Mirror>>) -> gdl::Result<Self> {
+    pub async fn start(block_size: u32, mirror: Option<Arc<Mirror>>) -> gdl::Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .map_err(crate::node_error)?;
@@ -30,8 +30,8 @@ impl Server {
             listener.local_addr().map_err(crate::node_error)?
         );
         let mut args = MockerConfig::default();
-        args.engine.block_size = BLOCK_SIZE as usize;
-        args.engine.num_gpu_blocks = blocks;
+        args.engine.block_size = block_size as usize;
+        args.engine.num_gpu_blocks = MAX_BLOCKS;
         args.engine.kv_cache_bytes_per_token = Some(crate::transfer::KV_BYTES_PER_TOKEN);
         args.engine.enable_prefix_caching = true;
         args.engine.speedup_ratio = 0.0;
@@ -70,7 +70,7 @@ impl Server {
                 tracing::error!(%error, "Dynamite mocker gRPC server failed");
             }
         });
-        tracing::info!(%address, model = MODEL, blocks, "Dynamite native vLLM mocker listening");
+        tracing::info!(%address, model = MODEL, blocks = MAX_BLOCKS, block_size, "Dynamite native vLLM mocker listening");
         Ok(Self {
             address,
             task,

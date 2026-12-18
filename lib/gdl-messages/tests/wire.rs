@@ -47,9 +47,11 @@ fn named_messagepack_preserves_the_inner_dynamo_payloads() {
 #[test]
 fn rollover_messages_preserve_block_identity() {
     use gdl_messages::{MockerReply, MockerRequest};
-    round_trip::<MockerRequest>(
-        json!({"Import":{"source":"a","blocks":[{"hash":u64::MAX,"parent":null,"tokens": (vec![42u32; 16])}]}}),
-        "Import",
-    );
+    for size in [16, 1024] {
+        round_trip::<MockerRequest>(
+            json!({"Import":{"source":"a","blocks":[{"hash":u64::MAX,"parent":null,"tokens": (vec![42u32; size])}]}}),
+            "Import",
+        );
+    }
     round_trip::<MockerReply>(json!({"Imported":{"blocks":1,"sequences":1}}), "Imported");
 }

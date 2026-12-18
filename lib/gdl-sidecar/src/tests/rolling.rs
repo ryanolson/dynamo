@@ -89,11 +89,24 @@ struct Worker {
 
 impl Worker {
     async fn start(n: u128, front: &Front) -> Self {
+        Self::configured(n, front, serde_json::json!({}), None).await
+    }
+
+    async fn configured(
+        n: u128,
+        front: &Front,
+        settings: serde_json::Value,
+        handoff: Option<bool>,
+    ) -> Self {
         let id = InstanceId::from_u128(n);
         front.plane.roster().join(id);
         let plane = plane(id, &front.broker);
         let ports = plane.ports("sidecar", &["cache"], &[]).await.unwrap();
-        let mocker = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+        let mocker = Arc::new(
+            Mocker::build(serde_json::from_value(settings).unwrap(), ())
+                .await
+                .unwrap(),
+        );
         let relay = Arc::new(Relay {
             target: OnceLock::new(),
             prepared: OnceLock::new(),
@@ -109,7 +122,7 @@ impl Worker {
                         cache: EventPublisher::current("cache").unwrap(),
                         mocker: UnaryClient::local(mocker.clone()),
                         relay: UnaryClient::local(relay.clone()),
-                        handoff: None,
+                        handoff,
                     },
                     (),
                 )
@@ -207,6 +220,11 @@ impl Front {
         // tokens cross a block boundary, adding a new leaf during each copy.
         let mut tokens = vec![1000 + stream as u32; PREFIX as usize];
         tokens.extend([2000 + self.round.get(); 9]);
+        self.route(workers, Some(stream), tokens).await
+    }
+
+    async fn route(&self, workers: [&Worker; 2], expected: Option<usize>, tokens: Vec<u32>) -> u32 {
+        let prompt = tokens.len() as u32;
         let mut head = request(tokens);
         head.0.stop_conditions.max_tokens = Some(9);
         let cx = Cx::new().with_timeout(BOUND);
@@ -222,16 +240,15 @@ impl Front {
             )
             .await
             .unwrap();
-        assert_eq!(
-            picked.index, stream,
-            "TwoTier picked the wrong stream owner"
-        );
+        if let Some(owner) = expected {
+            assert_eq!(picked.index, owner, "TwoTier picked the wrong stream owner");
+        }
         let mut replies = workers[picked.index].sink.generate(cx, head).await.unwrap();
         while let Some(item) = replies.next().await {
             let output = item.unwrap().0;
             if output.finish_reason.is_some() {
                 let usage = output.completion_usage.unwrap();
-                assert_eq!(usage.prompt_tokens, PREFIX + 9);
+                assert_eq!(usage.prompt_tokens, prompt);
                 assert_eq!(usage.completion_tokens, 9);
                 return usage.prompt_tokens_details.unwrap().cached_tokens.unwrap();
             }
@@ -324,4 +341,70 @@ async fn two_successive_replacements_keep_both_streams_warm() {
     })
     .await
     .expect("rolling test exceeded its deadline");
+}
+
+#[tokio::test]
+async fn long_histories_survive_prepare_and_a_32k_leave_delta() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    // This run includes 122 native calls, including 73 cold long prefills.
+    // Each individual transfer still uses BOUND.
+    timeout(Duration::from_secs(90), async {
+        let front = Front::new().await;
+        let settings = serde_json::json!({"block_size": 1024});
+        let a = Worker::configured(1, &front, settings.clone(), None).await;
+        let b = Worker::configured(2, &front, settings.clone(), Some(false)).await;
+        let history = |id| vec![id; 16_384 + 9];
+        for id in 0..24 {
+            let cold = tokio::join!(
+                cached(&a.sink, history(1000 + id)),
+                cached(&b.sink, history(2000 + id))
+            );
+            assert_eq!(cold, (0, 0));
+        }
+        for worker in [&a, &b] {
+            let image = worker.mocker.mirror.export().unwrap();
+            assert_eq!(image.len(), 384);
+            assert!(image.iter().all(|block| block.tokens.len() == 1024));
+        }
+
+        let c = Worker::configured(3, &front, settings.clone(), None).await;
+        let start = Instant::now();
+        a.prepare(&c).await;
+        assert!(start.elapsed() >= Duration::from_millis(2400));
+        assert_eq!(front.latest.of(c.id).unwrap().value.block_size, 1024);
+
+        // A whole new sequence arrived after pre-copy. The relay waits for
+        // all 416 native stores to reach the front before C serves any chat.
+        let extra = vec![3000; 32_768 + 9];
+        assert_eq!(cached(&a.sink, extra.clone()).await, 0);
+        a.retire().await;
+        front.plane.roster().leave(a.id);
+        drop(a);
+        assert_eq!(front.latest.of(c.id).unwrap().value.blocks.len(), 416);
+        for id in 0..24 {
+            let warm = tokio::join!(
+                front.route([&c, &b], Some(0), history(1000 + id)),
+                front.route([&c, &b], Some(1), history(2000 + id))
+            );
+            assert_eq!(warm, (16_384, 16_384));
+        }
+        assert_eq!(front.route([&c, &b], Some(0), extra).await, 32_768);
+
+        // Replace B without either hook. TwoTier may choose either survivor
+        // for a miss. Neither should have any of B's independent histories.
+        let d = Worker::configured(4, &front, settings, Some(false)).await;
+        assert!(b.hooks.take_triggers().is_empty());
+        assert!(b.hooks.close().is_empty());
+        front.plane.roster().leave(b.id);
+        drop(b);
+        for id in (0..24).step_by(2) {
+            let cold = tokio::join!(
+                front.route([&c, &d], None, history(2000 + id)),
+                front.route([&c, &d], None, history(2001 + id))
+            );
+            assert_eq!(cold, (0, 0));
+        }
+    })
+    .await
+    .expect("long rollover exceeded its deadline");
 }
