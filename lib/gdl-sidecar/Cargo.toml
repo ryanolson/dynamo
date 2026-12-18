@@ -36,4 +36,5 @@ zmq.workspace = true
 gdl-events = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "d5cf7ca9658962488e8d108ca43629ec25f31823" }
 gdl-model = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "d5cf7ca9658962488e8d108ca43629ec25f31823" }
 serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

@@ -174,21 +174,12 @@ impl Sink for Sidecar {
         tracing::trace!(gdl_request_id = %cx.id(), engine_request_id = %context.id(), "Dynamite request");
         let ctx = GenerateContext::with_metadata(context.context(), None, cx.meta().clone());
         let active = ActiveRequest::new(&self.active);
-        let mut interrupted = Box::pin(async move {
-            tokio::select! {
-                _ = cx.stopping() => {}
-                _ = async {
-                    match cx.deadline() {
-                        Some(deadline) => tokio::time::sleep_until(deadline.instant()).await,
-                        None => std::future::pending().await,
-                    }
-                } => {}
-            }
-            cx.check()
-        });
+        // A graceful stop drains this bounded generation through its terminal reply.
+        // Only cancellation or a deadline interrupts the native RPC.
+        let mut interrupted = Box::pin(async move { cx.done().await });
         let mut output = tokio::select! {
             biased;
-            stop = &mut interrupted => return Err(stop.err().unwrap_or_else(gdl::Error::cancelled)),
+            error = &mut interrupted => return Err(error),
             output = running.engine.generate(request.0, ctx) => output.map_err(node_error)?,
         };
         Ok(gdl::items(async_stream::stream! {
@@ -196,12 +187,10 @@ impl Sink for Sidecar {
             loop {
                 tokio::select! {
                     biased;
-                    stop = &mut interrupted => {
+                    error = &mut interrupted => {
                         drop(output);
                         drop(active);
-                        if let Err(error) = stop {
-                            yield Err(error);
-                        }
+                        yield Err(error);
                         break;
                     }
                     item = output.next() => {

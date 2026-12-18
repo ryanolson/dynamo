@@ -92,8 +92,7 @@ fn request(tokens: Vec<u32>) -> EngineRequest {
     )
 }
 
-#[tokio::test]
-async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
+async fn native_mocker() -> (Sidecar, StateSubjects, EventStream<KvSnapshot>) {
     let _ = tracing_subscriber::fmt().with_test_writer().try_init();
     let broker = Arc::new(MemoryBroker::default());
     let mut plane = StateSubjects::new(InstanceId::from_u128(1), Default::default(), None);
@@ -107,7 +106,7 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
         )
         .unwrap();
     let reader = plane.ports("reader", &[], &["cache"]).await.unwrap();
-    let mut snapshots = Building::router("reader")
+    let snapshots = Building::router("reader")
         .events(reader)
         .scope(async { EventStream::<KvSnapshot>::take("cache").unwrap() })
         .await;
@@ -128,6 +127,62 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
         })
         .await;
     sidecar.ready().await.unwrap();
+    (sidecar, plane, snapshots)
+}
+
+#[tokio::test]
+async fn graceful_stop_finishes_an_accepted_native_generation() {
+    let (sidecar, _plane, _snapshots) = native_mocker().await;
+    let cx = Cx::new();
+    let mut replies = sidecar
+        .generate(cx.clone(), request(vec![99; 32]))
+        .await
+        .unwrap();
+    let first = replies.next().await.unwrap().unwrap().0;
+    assert!(!first.token_ids.is_empty());
+    assert!(first.finish_reason.is_none());
+    cx.request_stop();
+
+    let mut tokens = first.token_ids.len();
+    let mut finish = None;
+    while let Some(reply) = replies.next().await {
+        assert!(finish.is_none(), "reply after terminal finish");
+        let output = reply.unwrap().0;
+        tokens += output.token_ids.len();
+        finish = output.finish_reason;
+    }
+    assert_eq!(finish, Some(FinishReason::Length), "truncated stream");
+    assert_eq!(tokens, 3);
+    assert_eq!(sidecar.active.load(Relaxed), 0);
+}
+
+#[tokio::test]
+async fn deadline_interrupts_even_during_a_graceful_stop() {
+    let (sidecar, _plane, _snapshots) = native_mocker().await;
+    let cx = Cx::new().with_timeout(Duration::from_secs(60));
+    let mut replies = sidecar
+        .generate(cx.clone(), request(vec![99; 32]))
+        .await
+        .unwrap();
+    cx.request_stop();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(61)).await;
+    let error = replies.next().await.unwrap().err().unwrap();
+    assert_eq!(error.kind(), gdl::ErrorKind::DeadlineExceeded);
+    assert!(replies.next().await.is_none());
+    assert_eq!(sidecar.active.load(Relaxed), 0);
+
+    let error = sidecar
+        .generate(cx, request(vec![99; 32]))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.kind(), gdl::ErrorKind::DeadlineExceeded);
+}
+
+#[tokio::test]
+async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
+    let (sidecar, _plane, mut snapshots) = native_mocker().await;
     let (sample, warm_start) = tokio::time::timeout(Duration::from_secs(10), async {
         // A fresh prefix on each attempt tolerates the PUB/SUB slow joiner.
         for n in 1000.. {
