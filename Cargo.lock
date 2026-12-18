@@ -5358,6 +5358,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdl-cache"
+version = "1.9.0"
+dependencies = [
+ "gdl",
+ "serde",
+]
+
+[[package]]
 name = "gdl-macros"
 version = "0.1.0"
 source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=d5cf7ca9658962488e8d108ca43629ec25f31823#d5cf7ca9658962488e8d108ca43629ec25f31823"
