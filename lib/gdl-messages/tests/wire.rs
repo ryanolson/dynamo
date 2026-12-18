@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use gdl::Message;
-use gdl_messages::{ChatChunk, ChatRequest, EngineReply, EngineRequest};
+use gdl_messages::{ChatChunk, ChatRequest, EngineReply, EngineRequest, TokenReply, TokenRequest};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
@@ -30,6 +30,16 @@ fn named_messagepack_preserves_the_inner_dynamo_payloads() {
     round_trip::<EngineRequest>(
         json!({"model": "dynamite", "token_ids": [1, 2, 3]}),
         "token_ids",
+    );
+    round_trip::<TokenRequest>(
+        json!({"model": "dynamite", "token_ids": [1, 2, 3]}),
+        "token_ids",
+    );
+    round_trip::<TokenReply>(
+        json!({"token_ids": [100], "tokens": [" hi"], "text": " hi", "finish_reason": "length",
+               "completion_usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4,
+                                    "prompt_tokens_details": {"cached_tokens": 2}}}),
+        "completion_usage",
     );
     round_trip::<EngineReply>(json!({"token_ids": [100], "text": "hi"}), "text");
 }

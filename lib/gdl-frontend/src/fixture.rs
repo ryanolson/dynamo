@@ -16,7 +16,20 @@ const CHAT_TEMPLATE: &str = "{% for message in messages %}{{ message.role }}: {{
 const EOS_ID: u32 = 256;
 const VOCAB_SIZE: u32 = 32_000;
 
-pub(crate) fn build() -> anyhow::Result<(Arc<OpenAIPreprocessor>, Arc<Backend>)> {
+pub(crate) fn preprocessor() -> anyhow::Result<Arc<OpenAIPreprocessor>> {
+    with_card(|card| {
+        let tokenizer = card.tokenizer()?;
+        OpenAIPreprocessor::new_with_model_formatter(card, tokenizer, None, None)
+    })
+}
+
+pub(crate) fn backend() -> anyhow::Result<Arc<Backend>> {
+    with_card(|card| Ok(Backend::from_tokenizer(card.tokenizer()?)))
+}
+
+/// Write the model fixture to a temporary directory and build a stage from
+/// it. The stage loads its state before the directory is removed.
+fn with_card<T>(stage: impl FnOnce(ModelDeploymentCard) -> anyhow::Result<T>) -> anyhow::Result<T> {
     let dir = tempfile::tempdir()?;
     let path = dir.path();
     fs::write(
@@ -45,11 +58,7 @@ pub(crate) fn build() -> anyhow::Result<(Arc<OpenAIPreprocessor>, Arc<Backend>)>
     card.model_type = ModelType::Chat;
     card.model_input = ModelInput::Tokens;
 
-    // Both stages load their state before the temporary fixture is removed.
-    let tokenizer = card.tokenizer()?;
-    let backend = Backend::from_tokenizer(tokenizer.clone());
-    let preprocessor = OpenAIPreprocessor::new_with_model_formatter(card, tokenizer, None, None)?;
-    Ok((preprocessor, backend))
+    stage(card)
 }
 
 fn tokenizer() -> Value {

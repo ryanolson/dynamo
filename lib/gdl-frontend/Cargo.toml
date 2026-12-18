@@ -3,7 +3,7 @@
 
 [package]
 name = "gdl-frontend"
-description = "Dynamo's chat preprocessor and detokenizer as a GDL operator"
+description = "Dynamo's chat preprocessor and detokenizer as GDL operators"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
