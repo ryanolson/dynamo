@@ -5,6 +5,24 @@ use gdl_cache::KvBlock;
 
 use super::*;
 
+#[test]
+fn cache_reader_uses_only_the_bound_subject() {
+    assert!(TwoTier::SUBSCRIBES.is_empty());
+}
+
+#[test]
+fn snapshot_credit_expires_after_two_seconds() {
+    let sample = Arc::new(snapshot(3, 3));
+    let read = |age| {
+        fresh_snapshot(EventValue {
+            value: Arc::clone(&sample),
+            age,
+        })
+    };
+    assert_eq!(read(Duration::from_secs(2)).as_ref(), Some(&sample));
+    assert!(read(Duration::from_secs(2) + Duration::from_nanos(1)).is_none());
+}
+
 fn first_id() -> InstanceId {
     InstanceId::from_u128(1)
 }

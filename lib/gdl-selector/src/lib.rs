@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 use dynamo_kv_hashing::{LocalBlockHash, routing::compute_block_hash_for_seq};
@@ -28,7 +29,9 @@ use dynamo_worker_selection::{
 use gdl::Build;
 use gdl_cache::KvSnapshot;
 use gdl_messages::EngineRequest;
-use gdl_routing::{Choice, Instance, InstanceId, Instances, LatestEvents, Request, Selector};
+use gdl_routing::{
+    Choice, EventValue, Instance, InstanceId, Instances, LatestEvents, Request, Selector,
+};
 
 const MODEL: &str = "dynamite";
 const BLOCK_SIZE: u32 = 16;
@@ -77,8 +80,6 @@ fn build_policy() -> gdl::Result<WorkerSelectionPolicy> {
 impl Selector for TwoTier {
     type Head = EngineRequest;
 
-    const SUBSCRIBES: &'static [&'static str] = &["cache"];
-
     async fn select<'a>(
         &'a self,
         request: Request<'a, EngineRequest>,
@@ -92,10 +93,16 @@ impl Selector for TwoTier {
             &head.token_ids,
             instances,
             request.declined(),
-            |id| self.cache.of(id).map(|event| event.value),
+            |id| self.cache.of(id).and_then(fresh_snapshot),
         )?;
         Ok(Choice::new(selected))
     }
+}
+
+// LatestEvents expires rows after three beats. Apply the selector's tighter
+// limit to both cache credit and load using the subscriber's steady clock.
+fn fresh_snapshot(event: EventValue<KvSnapshot>) -> Option<Arc<KvSnapshot>> {
+    (event.age <= Duration::from_secs(2)).then_some(event.value)
 }
 
 fn choose<'a>(
