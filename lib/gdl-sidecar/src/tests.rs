@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use super::cache::Cache;
 use super::*;
 use dynamo_backend_common::{FinishReason, PreprocessedRequest, SamplingOptions, StopConditions};
 use dynamo_kv_events::zmq_wire::BlockHashValue;

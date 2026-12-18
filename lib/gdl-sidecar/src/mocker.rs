@@ -26,10 +26,10 @@ impl Server {
             listener.local_addr().map_err(crate::node_error)?
         );
         let mut args = MockerConfig::default();
-        args.block_size = BLOCK_SIZE as usize;
-        args.num_gpu_blocks = blocks;
-        args.enable_prefix_caching = true;
-        args.speedup_ratio = 0.0;
+        args.engine.block_size = BLOCK_SIZE as usize;
+        args.engine.num_gpu_blocks = blocks;
+        args.engine.enable_prefix_caching = true;
+        args.engine.speedup_ratio = 0.0;
         let service = VllmMockerService::new(
             MockerServerConfig {
                 model: MODEL.into(),

@@ -27,8 +27,6 @@ use gdl_routing::EventPublisher;
 use tokio::sync::OnceCell;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-use cache::Cache;
-
 const MODEL: &str = "dynamite";
 const BLOCK_SIZE: u32 = 16;
 const MAX_BLOCKS: usize = 512;
@@ -181,7 +179,7 @@ impl Sink for Sidecar {
                 _ = cx.stopping() => {}
                 _ = async {
                     match cx.deadline() {
-                        Some(deadline) => tokio::time::sleep_until(deadline.instant().into()).await,
+                        Some(deadline) => tokio::time::sleep_until(deadline.instant()).await,
                         None => std::future::pending().await,
                     }
                 } => {}
