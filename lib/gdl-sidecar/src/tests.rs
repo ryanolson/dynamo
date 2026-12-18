@@ -370,7 +370,7 @@ async fn cached(
                 .unwrap()
                 .prompt_tokens_details
                 .and_then(|details| details.cached_tokens)
-                .unwrap_or(0);
+                .expect("native engine must report cached tokens, including zero");
         }
     }
     panic!("no terminal engine usage")
@@ -378,14 +378,69 @@ async fn cached(
 
 #[tokio::test]
 async fn drained_worker_transfers_shared_prefixes_before_replacement_chat() {
+    rollover(false).await;
+}
+
+#[tokio::test]
+async fn prepare_twice_then_leave_copies_the_last_branch() {
+    rollover(true).await;
+}
+
+#[test]
+fn handoff_is_a_runtime_setting() {
+    use gdl::{ConfigSchema, Configuration};
+    assert!(ManagedSidecarConfig::graph_fields().is_empty());
+    type Settings = <ManagedSidecarConfig as Configuration>::Table;
+    for value in ["{}", r#"{"handoff":false}"#, r#"{"handoff":true}"#] {
+        serde_json::from_str::<Settings>(value).unwrap();
+    }
+    assert!(serde_json::from_str::<Settings>(r#"{"handoff":42}"#).is_err());
+}
+
+async fn rollover(prepare: bool) {
     use gdl_routing::{
-        __runtime::LeaveParts, Fence, Handoff, Leave, LeaveCause, Lifecycle, Routing, UnaryClient,
+        __runtime::{LeaveParts, TriggerParts},
+        Fence, Handoff, Leave, LeaveCause, Routing, Trigger, TriggerOutcome, UnaryClient,
     };
+    use std::sync::Mutex;
     use tokio::sync::watch;
     use tokio::time::{Instant, timeout};
 
+    // Model the relay pinning one target through preparation and retirement.
+    type Receipt = (Option<String>, u32, u32);
+    struct Relay {
+        target: Arc<Mocker>,
+        receipts: Mutex<Vec<Receipt>>,
+    }
+
+    impl Unary for Relay {
+        type Req = MockerRequest;
+        type Resp = MockerReply;
+
+        async fn call(&self, cx: &Cx, request: MockerRequest) -> gdl::Result<MockerReply> {
+            let MockerRequest::Import { ref source, .. } = request else {
+                panic!("unexpected relay request")
+            };
+            assert_eq!(source, &InstanceId::from_u128(1).to_string());
+            let reply = self.target.call(cx, request).await?;
+            let MockerReply::Imported { blocks, sequences } = reply else {
+                panic!("missing receipt")
+            };
+            self.receipts.lock().unwrap().push((
+                cx.meta().get("dynamite-phase").cloned(),
+                blocks,
+                sequences,
+            ));
+            Ok(reply)
+        }
+    }
+
     let a = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
     let c = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+    let relay = Arc::new(Relay {
+        target: c.clone(),
+        receipts: Mutex::default(),
+    });
     let build = |mocker, relay, handoff| async move {
         let (cache, plane, snapshots) = state().await;
         let hooks = Lifecycle::new();
@@ -406,12 +461,12 @@ async fn drained_worker_transfers_shared_prefixes_before_replacement_chat() {
             })
             .await;
         sink.ready().await.unwrap();
-        (sink, hooks.close(), plane, snapshots)
+        (sink, hooks, plane, snapshots)
     };
-    // A local client stands in for the front relay's selection of C.
-    let (a, hooks, _a_plane, _) = build(a, c.clone(), true).await;
-    let (c, disabled, _c_plane, mut snapshots) = build(c.clone(), c, false).await;
-    assert!(disabled.is_empty());
+    let (a, hooks, _a_plane, _) = build(a, relay.clone(), None).await;
+    let (c, disabled, _c_plane, mut snapshots) = build(c, relay.clone(), Some(false)).await;
+    assert!(disabled.take_triggers().is_empty());
+    assert!(disabled.close().is_empty());
     let (b, _b_plane, _) = native_mocker().await;
     let branch = |id| [vec![11; 16], vec![id; 16], vec![17]].concat();
     assert_eq!(cached(&a, branch(12)).await, 0);
@@ -420,19 +475,11 @@ async fn drained_worker_transfers_shared_prefixes_before_replacement_chat() {
     assert_eq!(cached(&b, branch(12)).await, 0);
     assert_eq!(cached(&b, branch(12)).await, 32);
 
-    let [hook] = hooks.try_into().ok().unwrap();
-    let (drain, drained) = watch::channel(false);
-    let mut leaving = hook.start(Leave::new(LeaveParts {
-        operation: None,
-        cause: LeaveCause::Stop,
-        external: false,
-        routing: watch::channel(Routing::Confirmed).1,
-        drained,
-        deadline: Instant::now() + Duration::from_secs(10),
-        cx: Cx::new().with_timeout(Duration::from_secs(10)),
-        fence: Fence::new(InstanceId::from_u128(1), None),
-    }));
-    assert!(futures::poll!(&mut leaving).is_pending());
+    let [copy] = hooks.take_triggers().try_into().ok().unwrap();
+    assert_eq!(copy.trigger(), "kv-copy");
+    assert_eq!(copy.name(), "kv-copy");
+    let [hook] = hooks.close().try_into().ok().unwrap();
+    let fence = Fence::new(InstanceId::from_u128(1), None);
     assert!(
         snapshots
             .next()
@@ -443,18 +490,81 @@ async fn drained_worker_transfers_shared_prefixes_before_replacement_chat() {
             .blocks
             .is_empty()
     );
+    let mut expected = Vec::new();
+    if prepare {
+        let trigger = |revision, cx| {
+            Trigger::new(TriggerParts {
+                id: "move".into(),
+                name: "kv-copy".into(),
+                revision,
+                payload: Arc::default(),
+                deadline: Instant::now() + Duration::from_secs(10),
+                cx,
+                fence,
+                progress: Default::default(),
+            })
+        };
+        let cancelled = Cx::new();
+        cancelled.cancel();
+        assert!(matches!(
+            copy.start(trigger(1, cancelled)).await,
+            TriggerOutcome::Failed(_)
+        ));
+        assert!(relay.receipts.lock().unwrap().is_empty());
+        for revision in [2, 3] {
+            let cx = Cx::new().with_timeout(Duration::from_secs(10));
+            let start = Instant::now();
+            assert_eq!(
+                copy.start(trigger(revision, cx.clone())).await,
+                TriggerOutcome::Done
+            );
+            tracing::info!(revision, elapsed = ?start.elapsed(), "Test KV preparation");
+            assert!(!cx.meta().contains_key("dynamite-phase"));
+            expected.push((Some("prepare".to_string()), 3, 2));
+            assert_eq!(*relay.receipts.lock().unwrap(), expected);
+        }
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let view = snapshots.next().await.unwrap().unwrap().value;
+                if view.complete && view.blocks.len() == 3 {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("pre-copy did not reach the GDL snapshot before leave");
+        assert_eq!(cached(&a, branch(14)).await, 16);
+    }
+    let (drain, drained) = watch::channel(false);
+    let mut leaving = hook.start(Leave::new(LeaveParts {
+        operation: None,
+        cause: LeaveCause::Stop,
+        external: false,
+        routing: watch::channel(Routing::Confirmed).1,
+        drained,
+        deadline: Instant::now() + Duration::from_secs(10),
+        cx: Cx::new().with_timeout(Duration::from_secs(10)),
+        fence,
+    }));
+    assert!(futures::poll!(&mut leaving).is_pending());
+    assert_eq!(*relay.receipts.lock().unwrap(), expected);
+    let start = Instant::now();
     drain.send(true).unwrap();
     assert_eq!(
         timeout(Duration::from_secs(10), leaving).await.unwrap(),
         Handoff::Done
     );
+    tracing::info!(prepare, elapsed = ?start.elapsed(), "Test KV leave");
+    let count = if prepare { 4 } else { 3 };
+    expected.push((None, count, count - 1));
+    assert_eq!(*relay.receipts.lock().unwrap(), expected);
     drop(a);
 
     // No inference on C until its own ZMQ stream has populated the GDL snapshot.
     let image = timeout(Duration::from_secs(5), async {
         loop {
             let next = snapshots.next().await.unwrap().unwrap().value;
-            if next.blocks.len() == 3 {
+            if next.blocks.len() == count as usize {
                 break next;
             }
         }
@@ -473,8 +583,11 @@ async fn drained_worker_transfers_shared_prefixes_before_replacement_chat() {
             .iter()
             .filter(|b| b.parent_hash == Some(root.block_hash))
             .count(),
-        2
+        count as usize - 1
     );
+    if prepare {
+        assert_eq!(cached(&c, branch(14)).await, 32);
+    }
     assert_eq!(cached(&c, branch(12)).await, 32);
     assert_eq!(cached(&c, branch(13)).await, 32);
     assert_eq!(cached(&c, vec![44; 33]).await, 0);

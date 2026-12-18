@@ -283,12 +283,15 @@ pub struct ManagedSidecarConfig {
     pub mocker: UnaryClient<MockerRequest, MockerReply>,
     #[gdl(resource, service = "relay")]
     pub relay: UnaryClient<MockerRequest, MockerReply>,
-    #[gdl(graph, default = true)]
-    pub handoff: bool,
+    /// Enable both kv-copy and the final leave handoff. Defaults to true.
+    #[serde(default)]
+    pub handoff: Option<bool>,
 }
 
 /// Place beside Mocker. Relay runs on the front and forwards imports to
-/// the selected replacement. Set handoff=false for the cold control.
+/// the selected replacement. Set `handoff = false` in the runtime settings
+/// under `[node.Sidecar]` for the cold control. Otherwise the operator may
+/// trigger `kv-copy` before retirement. Leave always takes a fresh image.
 #[derive(gdl::Node)]
 pub struct ManagedSidecar {
     inner: Sidecar,
@@ -306,9 +309,15 @@ impl Build for ManagedSidecar {
             relay,
             handoff,
         } = config;
-        if handoff {
+        if handoff.unwrap_or(true) {
+            let lifecycle = Lifecycle::current()?;
             let local = mocker.clone();
-            Lifecycle::current()?.on_leave("kv-handoff", move |leave| {
+            let target = relay.clone();
+            lifecycle.on_trigger("kv-copy", "kv-copy", move |trigger| {
+                transfer::prepare(trigger, local.clone(), target.clone())
+            })?;
+            let local = mocker.clone();
+            lifecycle.on_leave("kv-handoff", move |leave| {
                 transfer::handoff(leave, local, relay)
             })?;
         }

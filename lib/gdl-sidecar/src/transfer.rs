@@ -13,7 +13,8 @@ use dynamo_mocker::common::protocols::{RawKvEvent, RawKvEventSink};
 use dynamo_mocker::services::zmq_events::ZmqKvEventSink;
 use gdl::{Cx, Error, Result};
 use gdl_messages::{MockerReply, MockerRequest, ResidentBlock};
-use gdl_routing::{Handoff, Leave, LeaveCause, UnaryClient};
+use gdl_routing::{Handoff, Leave, LeaveCause, Trigger, TriggerOutcome, UnaryClient};
+use tokio::time::Instant;
 
 use crate::{BLOCK_SIZE, MAX_BLOCKS, Mocker, node_error};
 
@@ -164,6 +165,7 @@ impl Mocker {
             exported,
             imported = blocks,
             sequences,
+            phase = phase(cx),
             "Dynamite KV import"
         );
         Ok(MockerReply::Imported { blocks, sequences })
@@ -172,27 +174,78 @@ impl Mocker {
 
 type Client = UnaryClient<MockerRequest, MockerReply>;
 
+fn phase(cx: &Cx) -> &str {
+    cx.meta()
+        .get("dynamite-phase")
+        .map_or("leave", String::as_str)
+}
+
+/// Warm a replacement while this worker still serves. The receipt describes
+/// only this image. Both engines can admit or evict more blocks before drain.
+pub(super) async fn prepare(trigger: Trigger, local: Client, relay: Client) -> TriggerOutcome {
+    let mut cx = trigger.cx().clone();
+    cx.insert_meta("dynamite-phase", "prepare");
+    let source = trigger.fence().instance().to_string();
+    match bounded_copy(
+        &cx,
+        trigger.deadline(),
+        &source,
+        local,
+        relay,
+        std::future::ready(()),
+    )
+    .await
+    {
+        Handoff::Nothing => TriggerOutcome::Nothing,
+        Handoff::Done => TriggerOutcome::Done,
+        Handoff::Partial { moved, left } => TriggerOutcome::Partial { moved, left },
+        Handoff::Failed(error) => TriggerOutcome::Failed(error),
+    }
+}
+
 pub(super) async fn handoff(leave: Leave, local: Client, relay: Client) -> Handoff {
     if leave.cause() != LeaveCause::Stop {
         return Handoff::Nothing;
     }
     let source = leave.fence().instance().to_string();
-    let cx = leave.cx();
-    tokio::select! {
+    // Never credit an earlier receipt. Reimport the final image even when
+    // preparation succeeded, since either side may have evicted a prefix.
+    bounded_copy(
+        leave.cx(),
+        leave.deadline(),
+        &source,
+        local,
+        relay,
+        leave.drained(),
+    )
+    .await
+}
+
+async fn bounded_copy(
+    cx: &Cx,
+    deadline: Instant,
+    source: &str,
+    local: Client,
+    relay: Client,
+    ready: impl Future<Output = ()>,
+) -> Handoff {
+    let result = tokio::select! {
         biased;
-        error = cx.done() => Handoff::Failed(error.to_string()),
-        _ = tokio::time::sleep_until(leave.deadline()) => Handoff::Failed("KV handoff deadline".into()),
+        error = cx.done() => Err(error),
+        _ = tokio::time::sleep_until(deadline) => Err(Error::deadline_exceeded()),
         result = async {
-            leave.drained().await;
-            transfer(cx, &source, local, relay).await
-        } => match result {
-            Ok(outcome) => outcome,
-            Err(error) => {
-                tracing::warn!(source, %error, "Dynamite KV handoff unconfirmed");
-                Handoff::Failed(error.to_string())
+            ready.await;
+            cx.check()?;
+            if Instant::now() >= deadline {
+                return Err(Error::deadline_exceeded());
             }
-        }
-    }
+            transfer(cx, source, local, relay).await
+        } => result,
+    };
+    result.unwrap_or_else(|error| {
+        tracing::warn!(source, phase = phase(cx), %error, "Dynamite KV handoff unconfirmed");
+        Handoff::Failed(error.to_string())
+    })
 }
 
 async fn transfer(cx: &Cx, source: &str, local: Client, relay: Client) -> Result<Handoff> {
@@ -200,7 +253,7 @@ async fn transfer(cx: &Cx, source: &str, local: Client, relay: Client) -> Result
         return Err(Error::node("missing KV export"));
     };
     let exported = blocks.len() as u64;
-    tracing::info!(source, exported, "Dynamite KV export");
+    tracing::info!(source, phase = phase(cx), exported, "Dynamite KV export");
     if exported == 0 {
         return Ok(Handoff::Nothing);
     }
@@ -219,6 +272,7 @@ async fn transfer(cx: &Cx, source: &str, local: Client, relay: Client) -> Result
     tracing::info!(
         source,
         exported,
+        phase = phase(cx),
         imported = moved,
         sequences,
         lost_tokens = left * u64::from(BLOCK_SIZE),
@@ -229,4 +283,82 @@ async fn transfer(cx: &Cx, source: &str, local: Client, relay: Client) -> Result
     } else {
         Handoff::Partial { moved, left }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MockerConfig;
+    use gdl::{Build, Unary};
+    use gdl_routing::{__runtime::LeaveParts, Fence, InstanceId, Routing};
+    use tokio::sync::watch;
+    use tokio::time::{Duration, Instant};
+
+    fn block(hash: u64, parent: Option<u64>) -> ResidentBlock {
+        ResidentBlock {
+            hash,
+            parent,
+            tokens: [42; 16],
+        }
+    }
+
+    #[test]
+    fn longest_sequences_first_with_shared_parents_and_no_orphan_replay() {
+        let image = [
+            block(10, None),
+            block(1, Some(10)),
+            block(2, Some(10)),
+            block(3, Some(2)),
+            block(4, Some(99)),
+            block(5, Some(4)),
+            block(6, Some(6)),
+            block(7, Some(6)),
+            block(8, Some(10)),
+        ]
+        .into_iter()
+        .map(|b| (b.hash, b))
+        .collect();
+        assert_eq!(paths(&image), [vec![10, 2, 3], vec![10, 1], vec![10, 8]]);
+    }
+
+    #[tokio::test]
+    async fn orphan_is_reported_as_lost_and_never_installed_as_a_root() {
+        let a = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+        a.mirror.0.lock().unwrap().insert(2, block(2, Some(1)));
+        let c = Arc::new(Mocker::build(MockerConfig {}, ()).await.unwrap());
+        let result = transfer(&Cx::new(), "a", Client::local(a), Client::local(c.clone()))
+            .await
+            .unwrap();
+        assert_eq!(result, Handoff::Partial { moved: 0, left: 1 });
+        assert!(c.mirror.export().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leave_budget_includes_drain_and_never_starts_a_late_export() {
+        struct Unexpected;
+        impl Unary for Unexpected {
+            type Req = MockerRequest;
+            type Resp = MockerReply;
+
+            async fn call(&self, _: &Cx, _: MockerRequest) -> Result<MockerReply> {
+                panic!("called a unary service before drain")
+            }
+        }
+        let client = Client::local(Arc::new(Unexpected));
+        let (_drain, drained) = watch::channel(false);
+        let leave = Leave::new(LeaveParts {
+            operation: None,
+            cause: LeaveCause::Stop,
+            external: false,
+            routing: watch::channel(Routing::Confirmed).1,
+            drained,
+            deadline: Instant::now() + Duration::from_secs(2),
+            cx: Cx::new(),
+            fence: Fence::new(InstanceId::from_u128(1), None),
+        });
+        assert!(matches!(
+            handoff(leave, client.clone(), client).await,
+            Handoff::Failed(_)
+        ));
+    }
 }
