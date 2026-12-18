@@ -1,0 +1,261 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use dynamo_backend_common::{FinishReason, PreprocessedRequest, SamplingOptions, StopConditions};
+use dynamo_kv_events::zmq_wire::BlockHashValue;
+use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
+use gdl::Message;
+use gdl_cache::KvBlock;
+use gdl_events::MemoryBroker;
+use gdl_model::{MAX_EVENT_BYTES, SubjectKind};
+use gdl_routing::__runtime::{Building, StateSubjects, SubjectType};
+use gdl_routing::EventStream;
+use gdl_routing::InstanceId;
+
+#[test]
+fn cache_links_stores_evicts_and_invalidates_on_a_gap() {
+    let mut cache = Cache::default();
+    let block = |block_hash, parent_hash| KvBlock {
+        dp_rank: 0,
+        block_hash,
+        parent_hash,
+        tokens_hash: 42,
+    };
+    let stored = [block(11, None), block(22, Some(11))];
+    assert!(cache.observe_sequence(0));
+    cache.store(stored.clone());
+    assert_eq!(cache.snapshot(2).blocks, stored);
+    assert_eq!(cache.snapshot(2).active_requests, 2);
+    assert!(cache.snapshot(2).complete);
+
+    cache.remove(vec![BlockHashValue::Unsigned(11)]);
+    assert_eq!(cache.snapshot(0).blocks, [block(22, Some(11))]);
+
+    assert!(cache.observe_sequence(2));
+    assert!(cache.snapshot(0).blocks.is_empty());
+    cache.store([block(33, None)]);
+    assert!(!cache.snapshot(0).complete);
+    assert_eq!(cache.snapshot(0).blocks, [block(33, None)]);
+    assert!(!cache.observe_sequence(2));
+    assert!(cache.snapshot(0).blocks.is_empty());
+
+    cache.clear();
+    assert!(cache.snapshot(0).complete);
+    assert!(cache.snapshot(0).blocks.is_empty());
+}
+
+#[test]
+fn cache_capacity_fits_the_gdl_frame_and_overflow_invalidates() {
+    let mut cache = Cache::default();
+    assert!(cache.observe_sequence(0));
+    cache.store(
+        (u64::MAX - MAX_BLOCKS as u64..u64::MAX).map(|hash| KvBlock {
+            dp_rank: 0,
+            block_hash: hash,
+            parent_hash: Some(u64::MAX),
+            tokens_hash: u64::MAX,
+        }),
+    );
+    let snapshot = cache.snapshot(u32::MAX);
+    assert!(snapshot.complete);
+    assert_eq!(snapshot.blocks.len(), MAX_BLOCKS);
+    assert!(serde_json::to_vec(&snapshot).unwrap().len() + 256 < MAX_EVENT_BYTES);
+    cache.store([KvBlock {
+        dp_rank: 0,
+        block_hash: u64::MAX,
+        parent_hash: None,
+        tokens_hash: u64::MAX,
+    }]);
+    assert!(!cache.snapshot(0).complete);
+    assert_eq!(cache.snapshot(0).blocks.len(), 1);
+}
+
+fn request(tokens: Vec<u32>) -> EngineRequest {
+    EngineRequest(
+        PreprocessedRequest::builder()
+            .model(MODEL.into())
+            .token_ids(tokens)
+            .sampling_options(SamplingOptions {
+                temperature: Some(0.0),
+                ..Default::default()
+            })
+            .output_options(Default::default())
+            .stop_conditions(StopConditions {
+                max_tokens: Some(3),
+                ignore_eos: Some(true),
+                ..Default::default()
+            })
+            .build()
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
+    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
+    let broker = Arc::new(MemoryBroker::default());
+    let mut plane = StateSubjects::new(InstanceId::from_u128(1), Default::default(), None);
+    plane
+        .declare(
+            SubjectType::of::<KvSnapshot>("cache", SubjectKind::State),
+            KvSnapshot::ENCODING,
+            Default::default(),
+            broker.clone(),
+            broker,
+        )
+        .unwrap();
+    let reader = plane.ports("reader", &[], &["cache"]).await.unwrap();
+    let mut snapshots = Building::router("reader")
+        .events(reader)
+        .scope(async { EventStream::<KvSnapshot>::take("cache").unwrap() })
+        .await;
+    plane.ready().await.unwrap();
+    let ports = plane.ports("sidecar", &["cache"], &[]).await.unwrap();
+    let sidecar = Building::router("sidecar")
+        .events(ports)
+        .scope(async {
+            Sidecar::build(
+                SidecarConfig {
+                    grpc_endpoint: None,
+                    cache: EventPublisher::current("cache").unwrap(),
+                },
+                (),
+            )
+            .await
+            .unwrap()
+        })
+        .await;
+    sidecar.ready().await.unwrap();
+    let (sample, warm_start) = tokio::time::timeout(Duration::from_secs(10), async {
+        // A fresh prefix on each attempt tolerates the PUB/SUB slow joiner.
+        for n in 1000.. {
+            let tokens: Vec<_> = (n..n + BLOCK_SIZE * 2).collect();
+            let expected = compute_block_hash_for_seq(&tokens, BLOCK_SIZE, Default::default());
+            let mut replies = sidecar.generate(Cx::new(), request(tokens)).await.unwrap();
+            assert_eq!(sidecar.active.load(Relaxed), 1);
+            let first = replies.next().await.unwrap().unwrap().0;
+            assert!(!first.token_ids.is_empty());
+            assert!(first.finish_reason.is_none());
+            let mut finish = None;
+            while let Some(reply) = replies.next().await {
+                finish = reply.unwrap().0.finish_reason;
+            }
+            assert_eq!(finish, Some(FinishReason::Length));
+            assert_eq!(sidecar.active.load(Relaxed), 0);
+            if let Ok(value) = tokio::time::timeout(Duration::from_millis(350), async {
+                loop {
+                    let snapshot = snapshots.next().await.unwrap().unwrap().value;
+                    if let Some(root) = snapshot
+                        .blocks
+                        .iter()
+                        .find(|b| b.parent_hash.is_none() && b.tokens_hash == expected[0].0)
+                        && snapshot.blocks.iter().any(|b| {
+                            b.parent_hash == Some(root.block_hash) && b.tokens_hash == expected[1].0
+                        })
+                    {
+                        break snapshot;
+                    }
+                }
+            })
+            .await
+            {
+                return (value, n);
+            }
+        }
+        unreachable!()
+    })
+    .await
+    .expect("no real ZMQ stores reached the GDL subscriber");
+    assert_eq!(sample.model, MODEL);
+    assert_eq!(sample.block_size, BLOCK_SIZE);
+    assert_eq!(sample.active_requests, 0);
+    let heartbeat = tokio::time::timeout(Duration::from_secs(3), snapshots.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(heartbeat.value, sample);
+
+    let warm = request((warm_start..warm_start + BLOCK_SIZE * 2 + 1).collect());
+    let last = sidecar
+        .generate(Cx::new(), warm)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await
+        .pop()
+        .unwrap()
+        .unwrap()
+        .0;
+    let cached_tokens = last
+        .completion_usage
+        .unwrap()
+        .prompt_tokens_details
+        .unwrap()
+        .cached_tokens
+        .unwrap();
+    assert_eq!(cached_tokens, BLOCK_SIZE * 2);
+    tracing::info!(cached_tokens, "Dynamite smoke repeated the observed prefix");
+
+    let first_hash = compute_block_hash_for_seq(
+        &(warm_start..warm_start + BLOCK_SIZE).collect::<Vec<_>>(),
+        BLOCK_SIZE,
+        Default::default(),
+    )[0]
+    .0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut newest_hash = 0;
+        for batch in 0..10 {
+            let start = 10_000 + batch * 2048;
+            let tokens = (start..start + 64 * BLOCK_SIZE).collect::<Vec<_>>();
+            newest_hash = compute_block_hash_for_seq(
+                &tokens[..BLOCK_SIZE as usize],
+                BLOCK_SIZE,
+                Default::default(),
+            )[0]
+            .0;
+            let reply = sidecar
+                .generate(Cx::new(), request(tokens))
+                .await
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await
+                .pop()
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply.0.finish_reason, Some(FinishReason::Length));
+        }
+        loop {
+            let snapshot = snapshots.next().await.unwrap().unwrap().value;
+            if snapshot.blocks.len() >= MAX_BLOCKS - 64
+                && snapshot.blocks.iter().any(|b| b.tokens_hash == newest_hash)
+                && snapshot.blocks.iter().all(|b| b.tokens_hash != first_hash)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the real engine eviction did not reach the GDL subscriber");
+
+    let cx = Cx::new();
+    let mut replies = sidecar
+        .generate(cx.clone(), request(vec![99; 32]))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = snapshots.next().await.unwrap().unwrap().value;
+            if snapshot.active_requests == 1 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("no active request reached the GDL subscriber");
+    cx.cancel();
+    let error = replies.next().await.unwrap().err().unwrap();
+    assert_eq!(error.kind(), gdl::ErrorKind::Cancelled);
+    assert_eq!(sidecar.active.load(Relaxed), 0);
+}

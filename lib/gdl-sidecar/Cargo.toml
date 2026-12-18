@@ -1,0 +1,39 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gdl-sidecar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+dynamo-backend-common.workspace = true
+dynamo-kv-events.workspace = true
+dynamo-kv-hashing.workspace = true
+dynamo-mocker.workspace = true
+dynamo-runtime.workspace = true
+dynamo-vllm.workspace = true
+dynamo-vllm-mocker = { path = "../mocker/servers/vllm" }
+gdl.workspace = true
+gdl-cache = { path = "../gdl-cache" }
+gdl-messages = { path = "../gdl-messages" }
+gdl-routing = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "d5cf7ca9658962488e8d108ca43629ec25f31823" }
+async-stream.workspace = true
+futures.workspace = true
+serde.workspace = true
+tmq.workspace = true
+tokio.workspace = true
+tokio-stream = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
+tonic-v14.workspace = true
+tonic-health-v14.workspace = true
+tracing.workspace = true
+zmq.workspace = true
+
+[dev-dependencies]
+gdl-events = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "d5cf7ca9658962488e8d108ca43629ec25f31823" }
+gdl-model = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "d5cf7ca9658962488e8d108ca43629ec25f31823" }
+serde_json.workspace = true
+tracing-subscriber.workspace = true

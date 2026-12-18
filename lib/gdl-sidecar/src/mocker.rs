@@ -1,0 +1,72 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
+use dynamo_mocker::common::protocols::MockerConfig;
+use dynamo_vllm::proto::{control_server::ControlServer, inference_server::InferenceServer};
+use dynamo_vllm_mocker::{MockerServerConfig, VllmMockerService};
+use tokio::{net::TcpListener, task::JoinHandle};
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic_v14::transport;
+
+use crate::{BLOCK_SIZE, MODEL};
+
+pub(super) struct Server {
+    pub address: String,
+    task: JoinHandle<()>,
+}
+
+impl Server {
+    pub async fn start(blocks: usize) -> gdl::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(crate::node_error)?;
+        let address = format!(
+            "http://{}",
+            listener.local_addr().map_err(crate::node_error)?
+        );
+        let mut args = MockerConfig::default();
+        args.block_size = BLOCK_SIZE as usize;
+        args.num_gpu_blocks = blocks;
+        args.enable_prefix_caching = true;
+        args.speedup_ratio = 0.0;
+        let service = VllmMockerService::new(
+            MockerServerConfig {
+                model: MODEL.into(),
+                ..Default::default()
+            },
+            args,
+        )
+        .map_err(crate::node_error)?;
+        let (health, health_service) = tonic_health_v14::server::health_reporter();
+        health
+            .set_serving::<ControlServer<VllmMockerService>>()
+            .await;
+        health
+            .set_serving::<InferenceServer<VllmMockerService>>()
+            .await;
+        let task = tokio::spawn(async move {
+            let result = transport::Server::builder()
+                .add_service(ControlServer::new(service.clone()))
+                .add_service(
+                    InferenceServer::new(service)
+                        .max_decoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE)
+                        .max_encoding_message_size(DEFAULT_MAX_GRPC_MESSAGE_SIZE),
+                )
+                .add_service(health_service)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+            if let Err(error) = result {
+                tracing::error!(%error, "Dynamite mocker gRPC server failed");
+            }
+        });
+        tracing::info!(%address, model = MODEL, blocks, "Dynamite native vLLM mocker listening");
+        Ok(Self { address, task })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}

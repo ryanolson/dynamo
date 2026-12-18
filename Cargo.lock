@@ -5366,6 +5366,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdl-events"
+version = "0.1.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=d5cf7ca9658962488e8d108ca43629ec25f31823#d5cf7ca9658962488e8d108ca43629ec25f31823"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "futures",
+ "hashlink",
+ "prometheus",
+]
+
+[[package]]
+name = "gdl-ext"
+version = "0.1.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=d5cf7ca9658962488e8d108ca43629ec25f31823#d5cf7ca9658962488e8d108ca43629ec25f31823"
+dependencies = [
+ "bytes",
+ "futures",
+ "gdl",
+ "serde",
+ "serde_bytes",
+ "tokio-util",
+]
+
+[[package]]
 name = "gdl-macros"
 version = "0.1.0"
 source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=d5cf7ca9658962488e8d108ca43629ec25f31823#d5cf7ca9658962488e8d108ca43629ec25f31823"
@@ -5401,11 +5426,78 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdl-model"
+version = "0.1.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=d5cf7ca9658962488e8d108ca43629ec25f31823#d5cf7ca9658962488e8d108ca43629ec25f31823"
+dependencies = [
+ "gdl-schema",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "gdl-routing"
+version = "0.1.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=d5cf7ca9658962488e8d108ca43629ec25f31823#d5cf7ca9658962488e8d108ca43629ec25f31823"
+dependencies = [
+ "arc-swap",
+ "crossbeam-utils",
+ "futures",
+ "gdl",
+ "gdl-events",
+ "gdl-ext",
+ "gdl-macros",
+ "gdl-model",
+ "gdl-schema",
+ "pin-project-lite",
+ "prometheus",
+ "rmp-serde",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "gdl-schema"
 version = "0.1.0"
 source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=d5cf7ca9658962488e8d108ca43629ec25f31823#d5cf7ca9658962488e8d108ca43629ec25f31823"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "gdl-sidecar"
+version = "1.9.0"
+dependencies = [
+ "async-stream",
+ "dynamo-backend-common",
+ "dynamo-kv-events",
+ "dynamo-kv-hashing",
+ "dynamo-mocker",
+ "dynamo-runtime",
+ "dynamo-vllm",
+ "dynamo-vllm-mocker",
+ "futures",
+ "gdl",
+ "gdl-cache",
+ "gdl-events",
+ "gdl-messages",
+ "gdl-model",
+ "gdl-routing",
+ "serde",
+ "serde_json",
+ "tmq",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tonic 0.14.6",
+ "tonic-health 0.14.6",
+ "tracing",
+ "tracing-subscriber",
+ "zmq",
 ]
 
 [[package]]
