@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "gdl-selector"
+description = "Dynamo two-tier worker selection for GDL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+dynamo-kv-hashing.workspace = true
+dynamo-kv-router.workspace = true
+dynamo-router-policies.workspace = true
+dynamo-router-protocol.workspace = true
+dynamo-slot-tracker.workspace = true
+dynamo-worker-selection.workspace = true
+gdl.workspace = true
+gdl-cache = { path = "../gdl-cache" }
+gdl-messages = { path = "../gdl-messages" }
+gdl-routing.workspace = true

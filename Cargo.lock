@@ -5487,6 +5487,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "gdl-selector"
+version = "1.9.0"
+dependencies = [
+ "dynamo-kv-hashing",
+ "dynamo-kv-router",
+ "dynamo-router-policies",
+ "dynamo-router-protocol",
+ "dynamo-slot-tracker",
+ "dynamo-worker-selection",
+ "gdl",
+ "gdl-cache",
+ "gdl-messages",
+ "gdl-routing",
+]
+
+[[package]]
 name = "gdl-sidecar"
 version = "1.9.0"
 dependencies = [
