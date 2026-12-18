@@ -7,6 +7,13 @@
 //! into OpenAI chat chunks. `Detokenize` calls the engine and decodes its
 //! token IDs. A graph can put its own forward nodes on [`TokenRequest`] and
 //! backward nodes on [`TokenReply`] between the two.
+//!
+//! Both nodes serve one model under the name [`MODEL`]. By default it is a
+//! small built-in fixture. Set `model_dir` in a node's configuration to a
+//! Hugging Face model directory (`config.json`, `tokenizer.json` and
+//! `tokenizer_config.json` with its chat template; no weights) to use that
+//! model's tokenizer and chat template instead. Give both nodes the same
+//! directory. A `model_dir` that does not hold such a model fails the build.
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -15,6 +22,7 @@ use gdl::{Build, Cx, Items, Next, Operator};
 use gdl_messages::{ChatChunk, ChatRequest, EngineReply, EngineRequest, TokenReply, TokenRequest};
 
 mod fixture;
+mod model;
 mod stage;
 
 pub const MODEL: &str = "dynamite";
@@ -30,8 +38,8 @@ impl Build for Preprocess {
     type Config = BTreeMap<String, String>;
     type Metrics = ();
 
-    async fn build(_: Self::Config, (): ()) -> gdl::Result<Self> {
-        let preprocessor = fixture::preprocessor().map_err(stage::node_error)?;
+    async fn build(config: Self::Config, (): ()) -> gdl::Result<Self> {
+        let preprocessor = model::preprocessor(&config)?;
         Ok(Self { preprocessor })
     }
 }
@@ -69,8 +77,8 @@ impl Build for Detokenize {
     type Config = BTreeMap<String, String>;
     type Metrics = ();
 
-    async fn build(_: Self::Config, (): ()) -> gdl::Result<Self> {
-        let backend = fixture::backend().map_err(stage::node_error)?;
+    async fn build(config: Self::Config, (): ()) -> gdl::Result<Self> {
+        let backend = model::backend(&config)?;
         Ok(Self { backend })
     }
 }

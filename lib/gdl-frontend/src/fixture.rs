@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{collections::BTreeMap, fs, sync::Arc};
+//! A small model for tests and demos: a byte-level tokenizer and a plain
+//! chat template, served as `dynamite`.
+
+use std::{collections::BTreeMap, fs};
 
 use dynamo_model_card::{
     model_card::{ModelDeploymentCard, ModelInfoType, PromptFormatterArtifact, TokenizerKind},
     model_type::{ModelInput, ModelType},
 };
-use dynamo_preprocessor::{OpenAIPreprocessor, backend::Backend};
 use serde_json::{Value, json};
 
 use crate::MODEL;
@@ -16,20 +18,11 @@ const CHAT_TEMPLATE: &str = "{% for message in messages %}{{ message.role }}: {{
 const EOS_ID: u32 = 256;
 const VOCAB_SIZE: u32 = 32_000;
 
-pub(crate) fn preprocessor() -> anyhow::Result<Arc<OpenAIPreprocessor>> {
-    with_card(|card| {
-        let tokenizer = card.tokenizer()?;
-        OpenAIPreprocessor::new_with_model_formatter(card, tokenizer, None, None)
-    })
-}
-
-pub(crate) fn backend() -> anyhow::Result<Arc<Backend>> {
-    with_card(|card| Ok(Backend::from_tokenizer(card.tokenizer()?)))
-}
-
 /// Write the model fixture to a temporary directory and build a stage from
 /// it. The stage loads its state before the directory is removed.
-fn with_card<T>(stage: impl FnOnce(ModelDeploymentCard) -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(crate) fn with_card<T>(
+    stage: impl FnOnce(ModelDeploymentCard) -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let dir = tempfile::tempdir()?;
     let path = dir.path();
     fs::write(

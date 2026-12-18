@@ -144,6 +144,6 @@ where
     }
 }
 
-pub(crate) fn node_error(error: impl std::fmt::Display) -> gdl::Error {
+fn node_error(error: impl std::fmt::Display) -> gdl::Error {
     gdl::Error::node(error.to_string())
 }
