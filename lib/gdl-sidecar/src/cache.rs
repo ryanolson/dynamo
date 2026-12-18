@@ -12,7 +12,9 @@ use dynamo_backend_common::LLMEngine;
 use dynamo_backend_common::kv_publisher::zmq_listener::{DecodedZmqKvBatch, decode_zmq_kv_batch};
 use dynamo_kv_events::zmq_wire::{BlockHashValue, KvCacheSpecKind, Locality, RawKvEvent};
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
-use dynamo_runtime::transports::zmq::sockets::{SubSocket, multipart_message};
+use dynamo_runtime::transports::zmq::sockets::{
+    SubSocket, connect_sub_socket_with_monitor, multipart_message,
+};
 use dynamo_vllm::VllmEngine;
 use futures::StreamExt;
 use gdl_cache::{KvBlock, KvSnapshot};
@@ -20,7 +22,7 @@ use gdl_routing::EventPublisher;
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
-use crate::{BLOCK_SIZE, MAX_BLOCKS, MODEL};
+use crate::{BLOCK_SIZE, MAX_BLOCKS, MODEL, STARTUP_TIMEOUT, node_error};
 
 const HEARTBEAT: Duration = Duration::from_millis(100);
 const MAX_BATCH_BYTES: usize = 1024 * 1024;
@@ -207,6 +209,32 @@ impl Cache {
     }
 }
 
+pub(super) async fn subscribe(
+    endpoint: &str,
+    topic: &str,
+) -> gdl::Result<(SubSocket, tmq::pair::Pair)> {
+    let (socket, mut monitor) = connect_sub_socket_with_monitor(endpoint, topic)
+        .await
+        .map_err(node_error)?;
+    // This monitor reports only handshake and disconnect. A handshake does
+    // not prove delivery of sequence zero, so only ingestion sets completeness.
+    let event = tokio::time::timeout(STARTUP_TIMEOUT, monitor.next())
+        .await
+        .map_err(|_| gdl::Error::node("KV source handshake timed out"))?
+        .ok_or_else(|| gdl::Error::node("KV source monitor ended before handshake"))?
+        .map_err(node_error)?;
+    let kind = event
+        .iter()
+        .next()
+        .and_then(|frame| Some(u16::from_ne_bytes(frame.get(..2)?.try_into().ok()?)));
+    if kind != Some(zmq::SocketEvent::HANDSHAKE_SUCCEEDED as u16) {
+        return Err(gdl::Error::node(
+            "KV source disconnected or invalid handshake",
+        ));
+    }
+    Ok((socket, monitor))
+}
+
 pub(super) async fn observe(
     (mut socket, mut monitor): (SubSocket, tmq::pair::Pair),
     engine: Arc<VllmEngine>,
@@ -230,22 +258,11 @@ pub(super) async fn observe(
                 tracing::warn!(%error, "Dynamite engine lost");
                 break;
             }
-            notification = monitor.next() => {
-                match notification {
-                    Some(Ok(event)) => {
-                        let kind = event.iter().next().and_then(|frame| {
-                            Some(u16::from_ne_bytes(frame.get(..2)?.try_into().ok()?))
-                        });
-                        if kind == Some(zmq::SocketEvent::DISCONNECTED as u16) {
-                            tracing::warn!("Dynamite KV source disconnected");
-                            break;
-                        }
-                    }
-                    _ => {
-                        tracing::warn!("Dynamite KV source monitor ended");
-                        break;
-                    }
-                }
+            _ = monitor.next() => {
+                // After the initial handshake any further notification means
+                // the connection is no longer continuous.
+                tracing::warn!("Dynamite KV source disconnected or monitor ended");
+                break;
             }
             _ = tick.tick() => {
                 let active_requests = active.load(Relaxed);
@@ -261,6 +278,7 @@ pub(super) async fn observe(
                 }
             }
             incoming = socket.next() => {
+                let before = cache.counts;
                 match incoming {
                     Some(Ok(message)) if message.iter().map(|f| f.len()).sum::<usize>() <= MAX_BATCH_BYTES => {
                         match decode_zmq_kv_batch(multipart_message(message)) {
@@ -279,6 +297,9 @@ pub(super) async fn observe(
                         tracing::warn!("Dynamite KV source ended");
                         break;
                     }
+                }
+                if (before.stores == 0 && cache.counts.stores > 0) || before.gaps != cache.counts.gaps {
+                    publisher.set(cache.snapshot(active.load(Relaxed)));
                 }
             }
         }

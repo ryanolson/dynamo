@@ -175,14 +175,12 @@ fn choose<'a>(
 }
 
 fn matched_blocks(snapshot: &KvSnapshot, hashes: &[LocalBlockHash]) -> usize {
-    if hashes.is_empty()
-        || !snapshot.complete
-        || snapshot.model != MODEL
-        || snapshot.block_size != BLOCK_SIZE
-    {
+    if hashes.is_empty() || snapshot.model != MODEL || snapshot.block_size != BLOCK_SIZE {
         return 0;
     }
 
+    // A gap discards all prior observations. Even an incomplete snapshot can
+    // prove a prefix using only the root and links observed since that gap.
     let mut children = HashMap::<_, Vec<_>>::new();
     for block in snapshot.blocks.iter().filter(|block| block.dp_rank == 0) {
         children

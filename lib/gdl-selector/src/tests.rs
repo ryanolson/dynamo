@@ -129,12 +129,42 @@ fn gap_wrong_parent_and_wrong_rank_stop_the_prefix() {
 }
 
 #[test]
+fn initial_loss_allows_only_observed_rooted_chains() {
+    let hashes = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default());
+    let mut partial = snapshot(0, 3);
+    partial.complete = false;
+    let root = partial.blocks.remove(0);
+    assert_eq!(matched_blocks(&partial, &hashes), 0);
+    partial.blocks.push(root);
+    assert_eq!(matched_blocks(&partial, &hashes), 3);
+    partial.blocks[0].tokens_hash ^= 1;
+    assert_eq!(matched_blocks(&partial, &hashes), 1);
+}
+
+#[test]
+fn midstream_gap_cannot_bridge_a_missing_parent_or_rank() {
+    let hashes = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default());
+    let before = snapshot(0, 3);
+    assert_eq!(matched_blocks(&before, &hashes), 3);
+    let mut after = before;
+    after.complete = false;
+    let mut middle = after.blocks.remove(1);
+    assert_eq!(matched_blocks(&after, &hashes), 1);
+    middle.dp_rank = 1;
+    after.blocks.push(middle);
+    assert_eq!(matched_blocks(&after, &hashes), 1);
+    after.blocks[2].dp_rank = 0;
+    assert_eq!(matched_blocks(&after, &hashes), 3);
+}
+
+#[test]
 fn skips_cache_credit_for_ineligible_snapshots() {
     let hashes = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default());
     let good = snapshot(0, 3);
     for bad in [
         KvSnapshot {
             complete: false,
+            blocks: Vec::new(),
             ..good.clone()
         },
         KvSnapshot {

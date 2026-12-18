@@ -17,7 +17,6 @@ use std::time::Duration;
 
 use dynamo_backend_common::{GenerateContext, KvEventSource, LLMEngine};
 use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
-use dynamo_runtime::transports::zmq::sockets::connect_sub_socket_with_monitor;
 use dynamo_vllm::{GrpcEndpoint, VllmEngine, VllmEngineOptions};
 use futures::StreamExt;
 use gdl::{Build, Cx, Items, Sink};
@@ -143,13 +142,11 @@ impl Sidecar {
                 "expected one native ZMQ KV source for rank 0",
             ));
         };
-        let (socket, monitor) = connect_sub_socket_with_monitor(endpoint, topic)
-            .await
-            .map_err(node_error)?;
+        let subscription = cache::subscribe(endpoint, topic).await?;
         tracing::info!(model = MODEL, block_size = BLOCK_SIZE, %endpoint, %topic,
             "Dynamite sidecar subscribed to native rank 0 KV events");
         tokio::spawn(cache::observe(
-            (socket, monitor),
+            subscription,
             engine,
             shutdown,
             Arc::clone(&self.cache),

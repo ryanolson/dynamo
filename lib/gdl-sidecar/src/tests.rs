@@ -47,6 +47,51 @@ fn cache_links_stores_evicts_and_invalidates_on_a_gap() {
 }
 
 #[test]
+fn loss_discards_old_links_and_keeps_new_stores_incomplete() {
+    let mut cache = Cache::default();
+    let block = |block_hash, parent_hash| KvBlock {
+        dp_rank: 0,
+        block_hash,
+        parent_hash,
+        tokens_hash: 42,
+    };
+    assert!(cache.observe_sequence(1));
+    cache.store([block(11, None), block(22, Some(11))]);
+    assert!(!cache.snapshot(0).complete);
+    assert_eq!(cache.snapshot(0).blocks.len(), 2);
+
+    assert!(cache.observe_sequence(3));
+    cache.store([block(33, Some(22))]);
+    assert_eq!(cache.snapshot(0).blocks, [block(33, Some(22))]);
+    assert!(cache.observe_sequence(4));
+    cache.store([block(44, None), block(55, Some(44))]);
+    let snapshot = cache.snapshot(0);
+    assert!(!snapshot.complete);
+    assert_eq!(
+        snapshot.blocks,
+        [block(33, Some(22)), block(44, None), block(55, Some(44))]
+    );
+}
+
+#[tokio::test]
+async fn kv_subscription_requires_handshake_before_ready() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("tcp://{}", listener.local_addr().unwrap());
+    let connect = cache::subscribe(&endpoint, "");
+    tokio::pin!(connect);
+    let peer = tokio::select! {
+        biased;
+        _ = &mut connect => panic!("ready without a ZMQ handshake"),
+        peer = listener.accept() => peer.unwrap().0,
+    };
+    drop(peer);
+    let result = tokio::time::timeout(Duration::from_secs(2), connect)
+        .await
+        .expect("disconnect should fail startup promptly");
+    assert!(result.is_err());
+}
+
+#[test]
 fn cache_capacity_fits_the_gdl_frame_and_overflow_invalidates() {
     let mut cache = Cache::default();
     assert!(cache.observe_sequence(0));
@@ -183,46 +228,39 @@ async fn deadline_interrupts_even_during_a_graceful_stop() {
 #[tokio::test]
 async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
     let (sidecar, _plane, mut snapshots) = native_mocker().await;
-    let (sample, warm_start) = tokio::time::timeout(Duration::from_secs(10), async {
-        // A fresh prefix on each attempt tolerates the PUB/SUB slow joiner.
-        for n in 1000.. {
-            let tokens: Vec<_> = (n..n + BLOCK_SIZE * 2).collect();
-            let expected = compute_block_hash_for_seq(&tokens, BLOCK_SIZE, Default::default());
-            let mut replies = sidecar.generate(Cx::new(), request(tokens)).await.unwrap();
-            assert_eq!(sidecar.active.load(Relaxed), 1);
-            let first = replies.next().await.unwrap().unwrap().0;
-            assert!(!first.token_ids.is_empty());
-            assert!(first.finish_reason.is_none());
-            let mut finish = None;
-            while let Some(reply) = replies.next().await {
-                finish = reply.unwrap().0.finish_reason;
-            }
-            assert_eq!(finish, Some(FinishReason::Length));
-            assert_eq!(sidecar.active.load(Relaxed), 0);
-            if let Ok(value) = tokio::time::timeout(Duration::from_millis(350), async {
-                loop {
-                    let snapshot = snapshots.next().await.unwrap().unwrap().value;
-                    if let Some(root) = snapshot
-                        .blocks
-                        .iter()
-                        .find(|b| b.parent_hash.is_none() && b.tokens_hash == expected[0].0)
-                        && snapshot.blocks.iter().any(|b| {
-                            b.parent_hash == Some(root.block_hash) && b.tokens_hash == expected[1].0
-                        })
-                    {
-                        break snapshot;
-                    }
-                }
-            })
-            .await
+    let warm_start = 1000;
+    let tokens: Vec<_> = (warm_start..warm_start + BLOCK_SIZE * 2).collect();
+    let expected = compute_block_hash_for_seq(&tokens, BLOCK_SIZE, Default::default());
+    let mut replies = sidecar.generate(Cx::new(), request(tokens)).await.unwrap();
+    assert_eq!(sidecar.active.load(Relaxed), 1);
+    let first = replies.next().await.unwrap().unwrap().0;
+    assert!(!first.token_ids.is_empty());
+    assert!(first.finish_reason.is_none());
+    let mut finish = None;
+    while let Some(reply) = replies.next().await {
+        finish = reply.unwrap().0.finish_reason;
+    }
+    assert_eq!(finish, Some(FinishReason::Length));
+    assert_eq!(sidecar.active.load(Relaxed), 0);
+    let sample = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = snapshots.next().await.unwrap().unwrap().value;
+            if snapshot.active_requests == 0
+                && let Some(root) = snapshot
+                    .blocks
+                    .iter()
+                    .find(|b| b.parent_hash.is_none() && b.tokens_hash == expected[0].0)
+                && snapshot.blocks.iter().any(|b| {
+                    b.parent_hash == Some(root.block_hash) && b.tokens_hash == expected[1].0
+                })
             {
-                return (value, n);
+                break snapshot;
             }
         }
-        unreachable!()
     })
     .await
-    .expect("no real ZMQ stores reached the GDL subscriber");
+    .expect("first prompt's ZMQ stores did not reach the GDL subscriber");
+    assert!(sample.complete);
     assert_eq!(sample.model, MODEL);
     assert_eq!(sample.block_size, BLOCK_SIZE);
     assert_eq!(sample.active_requests, 0);
@@ -254,12 +292,7 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
     assert_eq!(cached_tokens, BLOCK_SIZE * 2);
     tracing::info!(cached_tokens, "Dynamite smoke repeated the observed prefix");
 
-    let first_hash = compute_block_hash_for_seq(
-        &(warm_start..warm_start + BLOCK_SIZE).collect::<Vec<_>>(),
-        BLOCK_SIZE,
-        Default::default(),
-    )[0]
-    .0;
+    let first_hash = expected[0].0;
     tokio::time::timeout(Duration::from_secs(10), async {
         let mut newest_hash = 0;
         for batch in 0..10 {
