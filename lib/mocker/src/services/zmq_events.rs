@@ -22,6 +22,10 @@ use tokio::sync::{Mutex, mpsc};
 
 use crate::common::protocols::{RawKvEvent, RawKvEventSink};
 
+mod progress;
+use progress::Command;
+pub use progress::{ObservedWriter, WriterObservation};
+
 type MultipartMessage = Vec<Vec<u8>>;
 type SharedPubSocket = Arc<Mutex<Publish>>;
 
@@ -38,6 +42,7 @@ const REPLAY_BUFFER_CAPACITY: usize = 10_000;
 #[derive(Serialize)]
 #[serde(tag = "type")]
 enum ZmqRawKvEvent {
+    AllBlocksCleared {},
     BlockStored {
         block_hashes: Vec<u64>,
         parent_block_hash: Option<u64>,
@@ -58,7 +63,9 @@ enum ZmqRawKvEvent {
 }
 
 pub struct ZmqKvEventSink {
-    tx: mpsc::UnboundedSender<Vec<RawKvEvent>>,
+    tx: mpsc::UnboundedSender<Command>,
+    dp_rank: u32,
+    block_size: u32,
     endpoint: String,
     replay_endpoint: Option<String>,
 }
@@ -83,7 +90,7 @@ impl ZmqKvEventSink {
     ) -> Result<Self> {
         let runtime = tokio::runtime::Handle::try_current()
             .context("ZmqKvEventSink::bind requires an active Tokio runtime")?;
-        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<RawKvEvent>>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
 
         // Reserve the explicit replay port before choosing an automatic PUB port.
         let (mut router_socket, replay_endpoint) = if let Some(rp) = replay_port {
@@ -117,6 +124,7 @@ impl ZmqKvEventSink {
         let pub_socket: SharedPubSocket = Arc::new(Mutex::new(pub_socket));
         runtime.spawn(async move {
             let mut seq_num: u64 = 0;
+            let mut observation = 0;
             let mut ring_buffer: VecDeque<(u64, Bytes)> = VecDeque::new();
 
             loop {
@@ -215,11 +223,24 @@ impl ZmqKvEventSink {
                     }
 
                     msg_opt = rx.recv() => {
-                        let Some(raw_events) = msg_opt else { break };
+                        let (raw_events, mut admission) = match msg_opt {
+                            None => break,
+                            Some(Command::Observe(barrier)) => {
+                                barrier.answer(&mut observation, seq_num);
+                                continue;
+                            }
+                            Some(Command::Batch(raw_events, admission)) => (raw_events, admission),
+                        };
 
                         let payload = match encode_event_batch(&raw_events, block_size, dp_rank) {
                             Ok(Some(payload)) => payload,
-                            Ok(None) => continue,
+                            Ok(None) => {
+                                // Only a clear outside the device scope has no wire form.
+                                if let Some(guard) = &mut admission {
+                                    guard.sent = raw_events.iter().all(|raw| raw.storage_tier != StorageTier::Device);
+                                }
+                                continue;
+                            }
                             Err(e) => {
                                 tracing::warn!("Failed to serialize ZMQ KV event batch: {e}");
                                 continue;
@@ -240,9 +261,12 @@ impl ZmqKvEventSink {
                         ];
                         if let Err(e) = send_multipart(&pub_socket, frames).await {
                             tracing::warn!("Failed to send ZMQ KV event: {e}");
+                        } else if let Some(guard) = &mut admission {
+                            guard.sent = true;
                         }
 
-                        seq_num += 1;
+                        let Some(next) = seq_num.checked_add(1) else { break };
+                        seq_num = next;
                     }
                 }
             }
@@ -250,9 +274,16 @@ impl ZmqKvEventSink {
 
         Ok(Self {
             tx,
+            dp_rank,
+            block_size,
             endpoint,
             replay_endpoint,
         })
+    }
+
+    /// Give a single owner bounded admission and ordered observations.
+    pub fn observed(self) -> ObservedWriter {
+        ObservedWriter::new(self)
     }
 
     /// Bound address for engine discovery; sidecar resolves the wildcard host.
@@ -269,7 +300,7 @@ impl ZmqKvEventSink {
             return Ok(());
         }
         self.tx
-            .send(events)
+            .send(Command::Batch(events, None))
             .map_err(|_| anyhow::anyhow!("ZMQ event sink channel closed"))
     }
 }
@@ -355,6 +386,9 @@ fn convert_to_zmq_events(
                 medium,
                 group_idx: 0,
             }]
+        }
+        KvCacheEventData::Cleared if storage_tier == StorageTier::Device => {
+            vec![ZmqRawKvEvent::AllBlocksCleared {}]
         }
         KvCacheEventData::Cleared => vec![],
     }
@@ -567,6 +601,76 @@ mod tests {
             panic!("expected one BlockStored event");
         };
         assert_eq!(*medium, None);
+    }
+
+    fn store() -> RawKvEvent {
+        RawKvEvent {
+            event: stored_event(),
+            block_token_ids: Some(vec![vec![1, 2, 3, 4]]),
+            storage_tier: StorageTier::Device,
+            session_id: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_writer_barrier_follows_data_and_counts_unchanged_reads() {
+        let source = ZmqKvEventSink::bind(None, None, 0, 4).unwrap().observed();
+        let first = source.observe().unwrap();
+        source.publish_batch(vec![store(), store()]).unwrap();
+        let second = source.observe().unwrap();
+        let third = source.observe().unwrap();
+        let before = first.await.unwrap();
+        let after = second.await.unwrap();
+        let same = third.await.unwrap();
+        assert_eq!(
+            (before.cursor, after.cursor, same.cursor),
+            (None, Some(0), Some(0))
+        );
+        assert!(before.id < after.id && after.id < same.id);
+        assert!(before.captured_ms > 0);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_writer_bounds_admission_and_fails_pending_proof_on_overflow() {
+        let source = ZmqKvEventSink::bind(None, None, 0, 4).unwrap().observed();
+        let first = source.observe().unwrap();
+        // Hold the writer off the current-thread executor until the queue fills.
+        assert!((0..4096).any(|_| source.publish(store()).is_err()));
+        assert!(source.observe().is_err());
+        assert!(first.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_tokens_cannot_disappear_behind_a_healthy_proof() {
+        let source = ZmqKvEventSink::bind(None, None, 0, 4).unwrap().observed();
+        let mut event = store();
+        event.block_token_ids = None;
+        assert!(source.publish(event).is_err());
+        assert!(source.observe().is_err());
+    }
+
+    #[test]
+    fn a_device_clear_must_reach_the_source_cursor() {
+        use dynamo_kv_events::zmq_wire::{KvEventBatch, RawKvEvent as WireKvEvent};
+        let clear = RawKvEvent {
+            event: KvCacheEvent {
+                event_id: 2,
+                dp_rank: 0,
+                data: KvCacheEventData::Cleared,
+            },
+            storage_tier: StorageTier::Device,
+            block_token_ids: None,
+            session_id: None,
+        };
+        let bytes = encode_event_batch(&[clear], 4, 0)
+            .expect("encode clear")
+            .expect("a clear must never disappear behind a successful barrier");
+        let observed: KvEventBatch = rmp_serde::from_slice(&bytes).expect("decode clear");
+        assert_eq!(observed.data_parallel_rank, Some(0));
+        assert!(matches!(
+            observed.events.as_slice(),
+            [WireKvEvent::AllBlocksCleared { .. }]
+        ));
     }
 
     #[test]
