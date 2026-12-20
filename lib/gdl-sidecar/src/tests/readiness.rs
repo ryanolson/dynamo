@@ -11,11 +11,12 @@ use tonic_v14::server::NamedService;
 
 async fn external() -> (Sidecar, mocker::Server, StateSubjects) {
     let server = mocker::Server::start(BLOCK_SIZE, None).await.unwrap();
-    let (cache, plane, _) = state().await;
+    let ((worker_load, resident), plane, _) = state().await;
     let sidecar = Sidecar::build(
         SidecarConfig {
             grpc_endpoint: Some(server.address.clone()),
-            cache,
+            worker_load,
+            resident,
         },
         (),
     )
@@ -132,8 +133,9 @@ impl Unary for Local {
 #[tokio::test]
 async fn managed_waits_for_endpoint_and_inference_then_serves_immediately() {
     timeout(STARTUP_TIMEOUT, async {
-        let (cache, _plane, mut snapshots) = state().await;
-        let mocker = Mocker::build(MockerConfig::default(), ()).await.unwrap();
+        let ((worker_load, resident), _plane, mut snapshots) = state().await;
+        let (config, progress) = component();
+        let mocker = Mocker::build(config, ()).await.unwrap();
         let mut health = mocker.server.health.clone();
         type Inference = InferenceServer<VllmMockerService>;
         health.clear_service_status(Inference::NAME).await;
@@ -145,7 +147,9 @@ async fn managed_waits_for_endpoint_and_inference_then_serves_immediately() {
         let client = UnaryClient::local(local.clone());
         let mut sink = ManagedSidecar::build(
             ManagedSidecarConfig {
-                cache,
+                progress,
+                worker_load,
+                resident,
                 mocker: client.clone(),
                 relay: client,
                 handoff: Some(false),
@@ -197,7 +201,6 @@ async fn managed_waits_for_endpoint_and_inference_then_serves_immediately() {
         assert_eq!(cached(&sink, vec![72; 33]).await, 0);
         assert_eq!(local.mocker.mirror.export().unwrap().len(), 2);
         while let Some(sample) = snapshots.next().await {
-            let sample = sample.unwrap().value;
             if sample.complete && sample.blocks.len() == 2 {
                 assert_eq!(cached(&sink, vec![72; 33]).await, 32);
                 tracing::info!("First chat stored two blocks, repeat hit 32 tokens");

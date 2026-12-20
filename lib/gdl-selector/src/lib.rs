@@ -1,16 +1,14 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Run Dynamo's two-tier cost function on GDL worker snapshots.
+//! Run Dynamo's two-tier cost function on GDL load reports and recovered indexes.
 
 use std::{
-    collections::{HashMap, HashSet},
     io::{self, Write},
     sync::{
-        Arc, Mutex,
+        Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
 };
 
 use dynamo_kv_hashing::{LocalBlockHash, routing::compute_block_hash_for_seq};
@@ -27,17 +25,18 @@ use dynamo_worker_selection::{
     },
 };
 use gdl::Build;
-use gdl_cache::{DEFAULT_BLOCK_SIZE as BLOCK_SIZE, KvSnapshot, supported_block_size};
+use gdl_cache::{
+    CLOCK_UNCERTAINTY_MS, DEFAULT_BLOCK_SIZE as BLOCK_SIZE, EvidenceReader, MODEL, ResidentChange,
+    ResidentIndex, WorkerLoad, supported_block_size,
+};
 use gdl_messages::EngineRequest;
 use gdl_routing::{
-    Choice, EventValue, Instance, InstanceId, Instances, LatestEvents, Request, Selector,
+    Choice, Instance, InstanceId, Instances, LatestEvents, RecoveredLog, Request, Selector,
 };
-
-const MODEL: &str = "dynamite";
 
 /// Select an engine using Dynamo's two-tier policy and each worker's latest cache state.
 pub struct TwoTier {
-    cache: LatestEvents<KvSnapshot>,
+    cache: EvidenceReader,
     turn: AtomicUsize,
     policy: Mutex<WorkerSelectionPolicy>,
 }
@@ -46,7 +45,12 @@ pub struct TwoTier {
 #[derive(gdl::Config)]
 pub struct TwoTierSettings {
     #[gdl(resource)]
-    pub cache: LatestEvents<KvSnapshot>,
+    pub worker_load: LatestEvents<WorkerLoad>,
+    #[gdl(resource)]
+    pub resident: RecoveredLog<ResidentChange>,
+    /// Upper bound on the age error between worker and front clocks.
+    #[serde(default)]
+    pub clock_uncertainty_ms: Option<u64>,
 }
 
 impl Build for TwoTier {
@@ -55,7 +59,13 @@ impl Build for TwoTier {
 
     async fn build(settings: TwoTierSettings, (): ()) -> gdl::Result<Self> {
         Ok(Self {
-            cache: settings.cache,
+            cache: EvidenceReader::new(
+                settings.worker_load,
+                settings.resident,
+                settings
+                    .clock_uncertainty_ms
+                    .unwrap_or(CLOCK_UNCERTAINTY_MS),
+            ),
             turn: AtomicUsize::new(0),
             policy: Mutex::new(build_policy()?),
         })
@@ -92,16 +102,19 @@ impl Selector for TwoTier {
             &head.token_ids,
             instances,
             request.declined(),
-            |id| self.cache.of(id).and_then(fresh_snapshot),
+            |id, query| {
+                self.cache.get(id).map(|view| {
+                    query.estimate(
+                        &view.load.model,
+                        view.load.block_size,
+                        view.load.active_requests,
+                        view.index(),
+                    )
+                })
+            },
         )?;
         Ok(Choice::new(selected))
     }
-}
-
-// LatestEvents expires rows after three beats. Apply the selector's tighter
-// limit to both cache credit and load using the subscriber's steady clock.
-fn fresh_snapshot(event: EventValue<KvSnapshot>) -> Option<Arc<KvSnapshot>> {
-    (event.age <= Duration::from_secs(2)).then_some(event.value)
 }
 
 fn choose<'a>(
@@ -111,12 +124,18 @@ fn choose<'a>(
     tokens: &[u32],
     instances: Instances<'a>,
     declined: &[InstanceId],
-    mut latest: impl FnMut(InstanceId) -> Option<Arc<KvSnapshot>>,
+    mut latest: impl FnMut(InstanceId, &mut Prompt<'_>) -> Option<Estimate>,
 ) -> gdl::Result<Instance<'a>> {
+    let mut query = Prompt::new(model, tokens);
     let mut eligible: Vec<_> = instances
         .iter()
         .filter(|instance| !declined.contains(&instance.id()))
-        .map(|instance| (instance, latest(instance.id())))
+        .map(|instance| {
+            (
+                instance,
+                latest(instance.id(), &mut query).unwrap_or_default(),
+            )
+        })
         .collect();
     let candidates = eligible.len();
     if candidates == 0 {
@@ -126,34 +145,18 @@ fn choose<'a>(
     eligible.sort_unstable_by_key(|(instance, _)| instance.id());
     eligible.rotate_left(turn % candidates);
 
-    // The policy uses one block size for every row in a pick. Keep routing
-    // by load if workers disagree, without mixing units or cache credit.
-    let mut sizes = eligible.iter().filter_map(|(_, snapshot)| {
-        let snapshot = snapshot.as_ref()?;
-        (snapshot.model == MODEL && supported_block_size(snapshot.block_size))
-            .then_some(snapshot.block_size)
-    });
-    let block_size = sizes.next().unwrap_or(BLOCK_SIZE);
-    let hashes = if model == MODEL && sizes.all(|size| size == block_size) {
-        compute_block_hash_for_seq(tokens, block_size, Default::default())
-    } else {
-        Vec::new()
-    };
+    let block_size = query.size.unwrap_or(BLOCK_SIZE);
     let rows = Rows(
         eligible
             .iter()
             .enumerate()
-            .map(|(index, (_, snapshot))| {
+            .map(|(index, (_, estimate))| {
                 Candidate {
                     // Row IDs stay local to this pick and keep all 128-bit instance IDs distinct.
                     worker: WorkerWithDpRank::from_worker_id(index as u64),
-                    full_blocks_matched: snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| matched_blocks(snapshot, &hashes)),
+                    full_blocks_matched: if query.eligible { estimate.matched } else { 0 },
                     block_size,
-                    active: snapshot
-                        .as_ref()
-                        .map_or(0, |snapshot| snapshot.active_requests),
+                    active: estimate.active,
                 }
             })
             .collect(),
@@ -184,36 +187,56 @@ fn choose<'a>(
     Ok(instance)
 }
 
-fn matched_blocks(snapshot: &KvSnapshot, hashes: &[LocalBlockHash]) -> usize {
-    if hashes.is_empty() || snapshot.model != MODEL || !supported_block_size(snapshot.block_size) {
-        return 0;
+// Hash at most once for a pick. Retain only a score after inspecting
+// each immutable view. Mixed units disable cache credit for every row.
+struct Prompt<'a> {
+    tokens: &'a [u32],
+    eligible: bool,
+    size: Option<u32>,
+    hashes: Vec<LocalBlockHash>,
+}
+
+impl<'a> Prompt<'a> {
+    fn new(model: &str, tokens: &'a [u32]) -> Self {
+        Self {
+            tokens,
+            eligible: model == MODEL,
+            size: None,
+            hashes: vec![],
+        }
     }
 
-    // A gap discards all prior observations. Even an incomplete snapshot can
-    // prove a prefix using only the root and links observed since that gap.
-    let mut children = HashMap::<_, Vec<_>>::new();
-    for block in snapshot.blocks.iter().filter(|block| block.dp_rank == 0) {
-        children
-            .entry((block.parent_hash, block.tokens_hash))
-            .or_default()
-            .push(Some(block.block_hash));
-    }
-
-    // Keep every matching parent in case more than one path has the same tokens.
-    let mut parents = HashSet::from([None]);
-    let mut next = HashSet::new();
-    for (matched, hash) in hashes.iter().enumerate() {
-        for parent in parents.drain() {
-            if let Some(branch) = children.get(&(parent, hash.0)) {
-                next.extend(branch);
+    fn estimate(
+        &mut self,
+        model: &str,
+        size: u32,
+        active: u32,
+        index: Option<&ResidentIndex>,
+    ) -> Estimate {
+        if model != MODEL || !supported_block_size(size) {
+            return Estimate { active, matched: 0 };
+        }
+        if *self.size.get_or_insert(size) != size {
+            self.eligible = false;
+        }
+        let matched = if self.eligible
+            && let Some(index) = index
+        {
+            if self.hashes.is_empty() && self.tokens.len() >= size as usize {
+                self.hashes = compute_block_hash_for_seq(self.tokens, size, Default::default());
             }
-        }
-        if next.is_empty() {
-            return matched;
-        }
-        std::mem::swap(&mut parents, &mut next);
+            index.matched(self.hashes.iter().map(|h| h.0))
+        } else {
+            0
+        };
+        Estimate { active, matched }
     }
-    hashes.len()
+}
+
+#[derive(Default)]
+struct Estimate {
+    active: u32,
+    matched: usize,
 }
 
 struct Rows(Vec<Candidate>);

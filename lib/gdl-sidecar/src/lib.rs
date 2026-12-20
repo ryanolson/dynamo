@@ -5,6 +5,8 @@
 
 mod cache;
 mod mocker;
+mod progress;
+pub use progress::WriterProgress;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -21,14 +23,15 @@ use dynamo_runtime::pipeline::{AsyncEngineContextProvider, Context};
 use dynamo_vllm::{GrpcEndpoint, VllmEngine, VllmEngineOptions};
 use futures::{FutureExt, StreamExt};
 use gdl::{Build, Cx, Items, Sink, Unary};
-use gdl_cache::{DEFAULT_BLOCK_SIZE as BLOCK_SIZE, KvSnapshot, supported_block_size};
+use gdl_cache::{
+    DEFAULT_BLOCK_SIZE as BLOCK_SIZE, MODEL, ResidentChange, WorkerLoad, supported_block_size,
+};
 use gdl_messages::{EngineReply, EngineRequest, MockerReply, MockerRequest};
-use gdl_routing::{EventPublisher, Lifecycle, UnaryClient};
+use gdl_routing::{EventPublisher, Lifecycle, RebuildPublisher, UnaryClient};
 use tokio::sync::{OnceCell, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
-const MODEL: &str = "dynamite";
-const MAX_BLOCKS: usize = 512;
+use gdl_messages::MOCK_CACHE_BLOCKS as MAX_BLOCKS;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(gdl::Config)]
@@ -36,14 +39,18 @@ pub struct SidecarConfig {
     /// Native vLLM gRPC address. Omit it to start the CPU mocker on loopback.
     pub grpc_endpoint: Option<String>,
     #[gdl(resource)]
-    pub cache: EventPublisher<KvSnapshot>,
+    pub worker_load: EventPublisher<WorkerLoad>,
+    #[gdl(resource)]
+    pub resident: RebuildPublisher<ResidentChange>,
 }
 
 /// Streams Dynamo engine outputs and observes the engine's KV cache.
 #[derive(gdl::Node)]
 pub struct Sidecar {
     endpoint: Option<String>,
-    cache: Arc<EventPublisher<KvSnapshot>>,
+    worker_load: Arc<EventPublisher<WorkerLoad>>,
+    resident: RebuildPublisher<ResidentChange>,
+    progress: Option<Arc<WriterProgress>>,
     active: Arc<AtomicU32>,
     running: OnceCell<Running>,
     #[cfg(test)]
@@ -81,7 +88,9 @@ impl Build for Sidecar {
     async fn build(config: SidecarConfig, (): ()) -> gdl::Result<Self> {
         Ok(Self {
             endpoint: config.grpc_endpoint,
-            cache: Arc::new(config.cache),
+            worker_load: Arc::new(config.worker_load),
+            resident: config.resident,
+            progress: None,
             active: Arc::default(),
             running: OnceCell::new(),
             #[cfg(test)]
@@ -99,9 +108,14 @@ impl Build for Sidecar {
 
 impl Sidecar {
     async fn start(&self, endpoint: Option<&str>) -> gdl::Result<Running> {
+        let mirror = match &self.progress {
+            Some(progress) => Some(progress.mirror()?),
+            None if endpoint.is_none() => Some(Arc::new(transfer::Mirror::new(BLOCK_SIZE))),
+            None => None,
+        };
         let mocker = if endpoint.is_none() {
             Some(
-                mocker::Server::start(BLOCK_SIZE, None)
+                mocker::Server::start(BLOCK_SIZE, mirror.clone())
                     .await
                     .map_err(node_error)?,
             )
@@ -110,7 +124,7 @@ impl Sidecar {
         };
         let address = match &mocker {
             Some(server) => server.address.as_str(),
-            None => endpoint.expect("external endpoint was configured"),
+            None => endpoint.ok_or_else(|| gdl::Error::node("missing engine address"))?,
         };
         let endpoint = GrpcEndpoint::parse(address, "grpc_endpoint").map_err(node_error)?;
         let mut options = VllmEngineOptions::new(endpoint);
@@ -189,8 +203,12 @@ impl Sidecar {
             block_size,
             engine,
             shutdown,
-            Arc::clone(&self.cache),
-            Arc::clone(&self.active),
+            cache::Output {
+                load: self.worker_load.clone(),
+                resident: self.resident.clone(),
+                active: self.active.clone(),
+            },
+            cache::attach(mirror, block_size)?,
         ));
         Ok(running)
     }
@@ -267,8 +285,10 @@ fn node_error(error: impl std::fmt::Display) -> gdl::Error {
     gdl::Error::node(error.to_string())
 }
 
-#[derive(Default, gdl::Config, serde::Deserialize)]
+#[derive(Default, gdl::Config)]
 pub struct MockerConfig {
+    #[gdl(shared)]
+    pub progress: Arc<WriterProgress>,
     /// Set `block_size = 1024` under `[node.Mocker]` on every worker for
     /// long histories. Both profiles have 512 physical blocks. Default 16.
     #[serde(default)]
@@ -298,6 +318,7 @@ impl Build for Mocker {
         }
         let mirror = Arc::new(transfer::Mirror::new(block_size));
         let server = mocker::Server::start(block_size, Some(Arc::clone(&mirror))).await?;
+        config.progress.attach(Arc::clone(&mirror))?;
         Ok(Self {
             server,
             mirror,
@@ -315,12 +336,16 @@ impl Unary for Mocker {
         match request {
             MockerRequest::GetEndpoint => Ok(MockerReply::Endpoint(self.server.address.clone())),
             MockerRequest::Export => Ok(MockerReply::Exported(self.mirror.export()?)),
-            MockerRequest::Import { source, blocks } => {
+            MockerRequest::Import {
+                source,
+                transfer,
+                blocks,
+            } => {
                 let _guard = self.importing.try_lock().map_err(node_error)?;
                 tokio::select! {
                     biased;
                     error = cx.done() => Err(error),
-                    result = self.import(cx, &source, blocks) => result,
+                    result = self.import(cx, &source, transfer, blocks) => result,
                 }
             }
         }
@@ -329,8 +354,12 @@ impl Unary for Mocker {
 
 #[derive(gdl::Config)]
 pub struct ManagedSidecarConfig {
+    #[gdl(shared)]
+    pub progress: Arc<WriterProgress>,
     #[gdl(resource)]
-    pub cache: EventPublisher<KvSnapshot>,
+    pub worker_load: EventPublisher<WorkerLoad>,
+    #[gdl(resource)]
+    pub resident: RebuildPublisher<ResidentChange>,
     #[gdl(resource, service = "mocker")]
     pub mocker: UnaryClient<MockerRequest, MockerReply>,
     #[gdl(resource, service = "relay")]
@@ -356,7 +385,9 @@ impl Build for ManagedSidecar {
 
     async fn build(config: ManagedSidecarConfig, (): ()) -> gdl::Result<Self> {
         let ManagedSidecarConfig {
-            cache,
+            worker_load,
+            resident,
+            progress,
             mocker,
             relay,
             handoff,
@@ -373,14 +404,16 @@ impl Build for ManagedSidecar {
                 transfer::handoff(leave, local, relay)
             })?;
         }
-        let inner = Sidecar::build(
+        let mut inner = Sidecar::build(
             SidecarConfig {
                 grpc_endpoint: None,
-                cache,
+                worker_load,
+                resident,
             },
             (),
         )
         .await?;
+        inner.progress = Some(progress);
         Ok(Self { inner, mocker })
     }
 

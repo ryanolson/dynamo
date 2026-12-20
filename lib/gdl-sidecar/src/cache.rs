@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::sync::{
     Arc,
     atomic::{AtomicU32, Ordering::Relaxed},
@@ -12,27 +12,270 @@ use dynamo_backend_common::LLMEngine;
 use dynamo_backend_common::kv_publisher::zmq_listener::{DecodedZmqKvBatch, decode_zmq_kv_batch};
 use dynamo_kv_events::zmq_wire::{BlockHashValue, KvCacheSpecKind, Locality, RawKvEvent};
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
+use dynamo_mocker::services::zmq_events::WriterObservation;
 use dynamo_runtime::transports::zmq::sockets::{
     SubSocket, connect_sub_socket_with_monitor, multipart_message,
 };
 use dynamo_vllm::VllmEngine;
 use futures::StreamExt;
-use gdl_cache::{KvBlock, KvSnapshot};
-use gdl_routing::EventPublisher;
+use gdl::{ChangeKind, Coverage, Stamp};
+use gdl_cache::{Edit, KvBlock, Observation, ResidentChange, SourceKind, WorkerLoad, unix_ms};
+use gdl_routing::{Append, EventPublisher, RebuildPublisher};
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
-use crate::{MAX_BLOCKS, MODEL, STARTUP_TIMEOUT, node_error};
+use crate::{MODEL, STARTUP_TIMEOUT, node_error, transfer::Mirror};
+
+#[cfg(test)]
+mod tests;
 
 const HEARTBEAT: Duration = Duration::from_millis(100);
-const MAX_BATCH_BYTES: usize = 1024 * 1024;
+// Native batches include tokens. A full Mocker can send 512 × 1,024
+// five-byte token IDs plus metadata before we reduce them to hashes.
+const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EDITS: usize = 8192;
+const CURSORS: usize = 2048;
 
-pub(super) struct Cache {
+/// The sole native cursor owner. The materialized state lives behind the
+/// log handle. No broker wait or image construction runs in this loop.
+struct Cache<F> {
+    publish: F,
     block_size: u32,
-    blocks: BTreeMap<u64, KvBlock>,
-    complete: bool,
+    stamp: Stamp,
     sequence: Option<u64>,
+    controlled: bool,
+    evidence: Option<Observation>,
+    // A barrier can complete on another task before or after the last
+    // covered batch. Resolve it at that exact cut, including no-op batches.
+    cuts: VecDeque<(Option<u64>, Stamp)>,
+    sample: u64,
+    stopped: bool,
     counts: Counts,
+}
+
+impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
+    fn new(block_size: u32, attachment: u64, controlled: bool, publish: F) -> Self {
+        let mut cache = Self {
+            publish,
+            block_size,
+            controlled,
+            stamp: Stamp {
+                scope: SourceKind::Device.scope(block_size),
+                attachment,
+                ..Default::default()
+            },
+            sequence: None,
+            evidence: None,
+            cuts: VecDeque::new(),
+            sample: 0,
+            stopped: false,
+            counts: Counts::default(),
+        };
+        // Even a new empty worker must identify its source. A broker
+        // subscription handshake alone cannot establish complete coverage.
+        if controlled {
+            // The controlled writer is attached before the empty Mocker
+            // accepts requests. Even this base needs a matching barrier.
+            cache.stamp.generation = 1;
+            cache.record(ChangeKind::Clear, vec![]);
+        } else {
+            cache.invalidate();
+        }
+        cache.save();
+        cache
+    }
+
+    fn load(&mut self, active_requests: u32) -> WorkerLoad {
+        self.sample = self.sample.checked_add(1).unwrap_or_else(|| {
+            self.stopped = true;
+            u64::MAX
+        });
+        WorkerLoad {
+            model: MODEL.into(),
+            block_size: self.block_size,
+            active_requests,
+            observation: self.sample,
+            sampled_ms: unix_ms(),
+            healthy: !self.stopped,
+            watermark: self.stamp,
+            evidence: if self.stopped { None } else { self.evidence },
+        }
+    }
+
+    fn commit(&mut self, stamp: Stamp, kind: ChangeKind, edits: Vec<Edit>) -> bool {
+        if self.stopped {
+            return false;
+        }
+        match (self.publish)(ResidentChange { stamp, kind, edits }) {
+            Append::Sent | Append::Dropped => {
+                self.stamp = stamp;
+                true
+            }
+            failure => {
+                tracing::warn!(?failure, ?kind, "Dynamite KV mutation refused");
+                false
+            }
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.evidence = None;
+        self.cuts.clear();
+        let Some(generation) = self.stamp.generation.checked_add(1) else {
+            self.stopped = true;
+            return;
+        };
+        let stamp = Stamp {
+            generation,
+            revision: 0,
+            coverage: Coverage::Observed,
+            ..self.stamp
+        };
+        if !self.commit(stamp, ChangeKind::Invalidate, vec![]) {
+            self.stopped = true;
+        }
+    }
+
+    fn record(&mut self, kind: ChangeKind, edits: Vec<Edit>) -> bool {
+        let Some(revision) = self.stamp.revision.checked_add(1) else {
+            self.invalidate();
+            return false;
+        };
+        let mut next = Stamp {
+            revision,
+            ..self.stamp
+        };
+        if kind == ChangeKind::Clear {
+            next.coverage = Coverage::Complete;
+        }
+        if !self.commit(next, kind, edits) {
+            self.invalidate();
+            return false;
+        }
+        true
+    }
+
+    fn save(&mut self) {
+        if self.controlled && !self.stopped {
+            if self.cuts.len() == CURSORS {
+                self.cuts.pop_front();
+            }
+            self.cuts.push_back((self.sequence, self.stamp));
+        }
+    }
+
+    fn observe(&mut self, proof: &WriterObservation) -> gdl::Result<Option<Observation>> {
+        if self.stopped
+            || !self.controlled
+            || proof.id == 0
+            || self.evidence.is_some_and(|e| e.id >= proof.id)
+        {
+            return Err(gdl::Error::node("invalid KV writer observation"));
+        }
+        if proof.cursor > self.sequence {
+            self.evidence = None;
+            return Ok(None);
+        }
+        let stamp = self
+            .cuts
+            .iter()
+            .rev()
+            .find_map(|(cursor, stamp)| (*cursor == proof.cursor).then_some(*stamp))
+            .ok_or_else(|| gdl::Error::node("KV observation crossed a lost batch or expired"))?;
+        let observation = Observation {
+            id: proof.id,
+            captured_ms: proof.captured_ms,
+            cursor: proof.cursor,
+            stamp,
+        };
+        self.evidence = Some(observation);
+        Ok(Some(observation))
+    }
+
+    fn receive(&mut self, message: tmq::Multipart) {
+        if message.iter().map(|f| f.len()).sum::<usize>() > MAX_BATCH_BYTES {
+            self.invalidate();
+            tracing::warn!("Dynamite rejected an oversized KV batch");
+            return;
+        }
+        match decode_zmq_kv_batch(multipart_message(message)) {
+            Ok(decoded) => self.ingest(decoded),
+            Err(error) => {
+                self.invalidate();
+                tracing::warn!(%error, "Dynamite failed to decode KV batch");
+            }
+        }
+    }
+
+    fn ingest(&mut self, decoded: DecodedZmqKvBatch) {
+        if self.stopped || !matches!(decoded.batch.data_parallel_rank, None | Some(0)) {
+            return;
+        }
+        let sequence = decoded.source_cursor;
+        let previous = self.sequence;
+        if previous.map_or(sequence != 0, |last| last.checked_add(1) != Some(sequence)) {
+            self.counts.gaps += 1;
+            self.invalidate();
+            tracing::warn!(?previous, sequence, "Dynamite KV sequence gap");
+            if previous.is_some_and(|last| sequence <= last) {
+                return;
+            }
+        }
+        self.sequence = Some(sequence);
+        self.counts.batches += 1;
+        let mut change = Mutation::default();
+        for event in decoded.batch.events {
+            if !change.apply(event, self.block_size) {
+                self.invalidate();
+                tracing::warn!(
+                    sequence,
+                    "Dynamite rejected a malformed or oversized KV batch"
+                );
+                return;
+            }
+        }
+        if (change.kind == ChangeKind::Clear || !change.edits.is_empty())
+            && !self.record(change.kind, change.edits)
+        {
+            return;
+        }
+        self.counts.stores += change.stores;
+        self.counts.removals += change.removals;
+        self.save();
+        if !self.controlled && !self.stopped {
+            // Event-only engines can attest a new batch, never an idle tick.
+            let time = decoded.batch.ts;
+            self.evidence = sequence
+                .checked_add(1)
+                .filter(|_| time.is_finite() && time > 0.)
+                .map(|id| Observation {
+                    id,
+                    captured_ms: (time * 1000.) as u64,
+                    cursor: Some(sequence),
+                    stamp: self.stamp,
+                });
+        }
+    }
+
+    fn log(&self, active_requests: u32) {
+        let Counts {
+            batches,
+            stores,
+            removals,
+            gaps,
+        } = self.counts;
+        tracing::info!(
+            batches,
+            stores,
+            removals,
+            gaps,
+            active_requests,
+            revision = self.stamp.revision,
+            generation = self.stamp.generation,
+            complete = self.stamp.coverage == Coverage::Complete,
+            "Dynamite KV residency"
+        );
+    }
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -43,97 +286,21 @@ struct Counts {
     gaps: u64,
 }
 
-impl Cache {
-    pub(super) fn new(block_size: u32) -> Self {
-        Self {
-            block_size,
-            blocks: BTreeMap::new(),
-            complete: false,
-            sequence: None,
-            counts: Counts::default(),
-        }
-    }
+#[derive(Default)]
+struct Mutation {
+    kind: ChangeKind,
+    edits: Vec<Edit>,
+    stores: u64,
+    removals: u64,
+}
 
-    pub(super) fn snapshot(&self, active_requests: u32) -> KvSnapshot {
-        KvSnapshot {
-            model: MODEL.into(),
-            block_size: self.block_size,
-            active_requests,
-            complete: self.complete,
-            blocks: self.blocks.values().cloned().collect(),
-        }
-    }
-
-    fn invalidate(&mut self) {
-        self.blocks.clear();
-        self.complete = false;
-    }
-
-    pub(super) fn clear(&mut self) {
-        self.blocks.clear();
-        self.complete = true;
-    }
-
-    pub(super) fn observe_sequence(&mut self, sequence: u64) -> bool {
-        let previous = self.sequence;
-        match previous {
-            None if sequence == 0 => self.complete = true,
-            Some(last) if last.checked_add(1) == Some(sequence) => {}
-            _ => {
-                self.counts.gaps += 1;
-                self.invalidate();
-                tracing::warn!(?previous, sequence, "Dynamite KV sequence gap");
-                if previous.is_some_and(|last| sequence <= last) {
-                    return false;
-                }
-            }
-        }
-        self.sequence = Some(sequence);
-        true
-    }
-
-    pub(super) fn store(&mut self, blocks: impl IntoIterator<Item = KvBlock>) {
-        for block in blocks {
-            if self.blocks.len() == MAX_BLOCKS && !self.blocks.contains_key(&block.block_hash) {
-                self.invalidate();
-                tracing::warn!(
-                    MAX_BLOCKS,
-                    "Dynamite cache snapshot exceeded its block limit"
-                );
-            }
-            self.blocks.insert(block.block_hash, block);
-            self.counts.stores += 1;
-        }
-    }
-
-    pub(super) fn remove(&mut self, hashes: Vec<BlockHashValue>) {
-        self.counts.removals += hashes.len() as u64;
-        for hash in hashes {
-            self.blocks.remove(&hash.into_u64());
-        }
-    }
-
-    fn ingest(&mut self, decoded: DecodedZmqKvBatch) {
-        if !matches!(decoded.batch.data_parallel_rank, None | Some(0)) {
-            self.invalidate();
-            tracing::warn!(rank = ?decoded.batch.data_parallel_rank, "Unexpected Dynamite KV rank");
-            return;
-        }
-        if !self.observe_sequence(decoded.source_cursor) {
-            return;
-        }
-        self.counts.batches += 1;
-        for event in decoded.batch.events {
-            self.apply(event);
-        }
-    }
-
-    fn apply(&mut self, event: RawKvEvent) {
+impl Mutation {
+    fn apply(&mut self, event: RawKvEvent, size: u32) -> bool {
         if !matches!(event.medium(), None | Some("GPU" | "DEVICE"))
             || !matches!(event.locality(), None | Some(Locality::Local))
             || event.ownership_wire().is_some()
         {
-            return;
+            return true;
         }
         match event {
             RawKvEvent::BlockStored {
@@ -154,68 +321,57 @@ impl Cache {
                 && cache_namespace.as_deref().unwrap_or("").is_empty()
                 && request_cache_salt
                     .as_ref()
-                    .and_then(|salt| salt.as_deref())
+                    .and_then(|s| s.as_deref())
                     .unwrap_or("")
                     .is_empty()
                 && block_mm_infos.iter().flatten().all(Option::is_none) =>
             {
-                if block_size != self.block_size as usize
+                if block_size != size as usize
                     || block_hashes.len().checked_mul(block_size) != Some(token_ids.len())
+                    || block_hashes.len() > MAX_EDITS - self.edits.len()
                 {
-                    self.invalidate();
-                    tracing::warn!(
-                        block_size,
-                        "Dynamite received a malformed or non-full KV store"
-                    );
-                    return;
+                    return false;
                 }
-                let local_hashes =
-                    compute_block_hash_for_seq(&token_ids, self.block_size, Default::default());
-                let mut parent_hash = parent_block_hash.map(BlockHashValue::into_u64);
-                self.store(
-                    block_hashes
-                        .into_iter()
-                        .zip(local_hashes)
-                        .map(|(hash, local)| {
-                            let block_hash = hash.into_u64();
-                            KvBlock {
-                                dp_rank: 0,
-                                block_hash,
-                                parent_hash: parent_hash.replace(block_hash),
-                                tokens_hash: local.0,
-                            }
-                        }),
-                );
+                let hashes = compute_block_hash_for_seq(&token_ids, size, Default::default());
+                if hashes.len() != block_hashes.len() {
+                    return false;
+                }
+                self.stores += block_hashes.len() as u64;
+                let mut parent = parent_block_hash.map(BlockHashValue::into_u64);
+                for (id, local) in block_hashes.into_iter().zip(hashes) {
+                    let block_hash = id.into_u64();
+                    self.edits.push(Edit::Store(KvBlock {
+                        dp_rank: 0,
+                        block_hash,
+                        parent_hash: parent.replace(block_hash),
+                        tokens_hash: local.0,
+                    }));
+                }
             }
             RawKvEvent::BlockRemoved {
                 block_hashes,
                 group_idx: None | Some(0),
                 ..
             } => {
-                self.remove(block_hashes);
+                if block_hashes.len() > MAX_EDITS - self.edits.len() {
+                    return false;
+                }
+                self.removals += block_hashes.len() as u64;
+                self.edits.extend(
+                    block_hashes
+                        .into_iter()
+                        .map(|id| Edit::Remove(id.into_u64())),
+                );
             }
-            RawKvEvent::AllBlocksCleared { .. } => self.clear(),
+            RawKvEvent::AllBlocksCleared { .. } => {
+                // The scope was checked above. A clear supersedes all
+                // earlier operations of this batch without publishing a prefix.
+                self.kind = ChangeKind::Clear;
+                self.edits.clear();
+            }
             _ => {}
         }
-    }
-
-    fn log(&self, active_requests: u32) {
-        let Counts {
-            batches,
-            stores,
-            removals,
-            gaps,
-        } = self.counts;
-        tracing::info!(
-            batches,
-            stores,
-            removals,
-            gaps,
-            active_requests,
-            blocks = self.blocks.len(),
-            complete = self.complete,
-            "Dynamite KV snapshot"
-        );
+        true
     }
 }
 
@@ -245,86 +401,150 @@ pub(super) async fn subscribe(
     Ok((socket, monitor))
 }
 
+pub(super) struct Output {
+    pub load: Arc<EventPublisher<WorkerLoad>>,
+    pub resident: RebuildPublisher<ResidentChange>,
+    pub active: Arc<AtomicU32>,
+}
+
+type Control = (
+    Arc<Mirror>,
+    tokio::sync::mpsc::Receiver<crate::progress::Barrier>,
+);
+
+pub(super) fn attach(mirror: Option<Arc<Mirror>>, size: u32) -> gdl::Result<Option<Control>> {
+    mirror
+        .map(|m| {
+            if m.block_size != size as usize || !m.healthy() {
+                return Err(gdl::Error::node("wrong native progress source"));
+            }
+            let rx = m.progress.take()?;
+            Ok((m, rx))
+        })
+        .transpose()
+}
+
 pub(super) async fn observe(
     (mut socket, mut monitor): (SubSocket, tmq::pair::Pair),
     block_size: u32,
     engine: Arc<VllmEngine>,
     shutdown: CancellationToken,
-    publisher: Arc<EventPublisher<KvSnapshot>>,
-    active: Arc<AtomicU32>,
+    output: Output,
+    control: Option<Control>,
 ) {
-    let mut cache = Cache::new(block_size);
+    let (writer, mut requests) = control.unzip();
+    let attachment = writer
+        .as_ref()
+        .map_or_else(|| rand::random::<u64>().max(1), |m| m.attachment);
+    let mut cache = Cache::new(block_size, attachment, writer.is_some(), |c| {
+        output.resident.try_append(c)
+    });
+    // Keep the in-flight writer barrier across socket and timer wakes.
+    let proofs = async_stream::stream! {
+        if let Some(receiver)=&mut requests {
+            while let Some(request)=receiver.recv().await{
+                yield request.receive().await;
+            }
+        }
+        std::future::pending::<()>().await;
+    };
+    tokio::pin!(proofs);
+    let mut waiting = None;
+    let mut periodic = false;
     let mut tick = interval(HEARTBEAT);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut logged = Counts::default();
     let mut last_log = Instant::now();
     let lost = engine.engine_lost();
     tokio::pin!(lost);
-
     loop {
+        let mut sample = false;
         tokio::select! {
             biased;
-            _ = shutdown.cancelled() => return,
-            error = &mut lost => {
-                tracing::warn!(%error, "Dynamite engine lost");
+            _=shutdown.cancelled()=>return,
+            error=&mut lost=>{
+                tracing::warn!(%error,"Dynamite engine lost");
                 break;
             }
-            _ = monitor.next() => {
-                // After the initial handshake any further notification means
-                // the connection is no longer continuous.
+            _=monitor.next()=>{
                 tracing::warn!("Dynamite KV source disconnected or monitor ended");
                 break;
             }
-            _ = tick.tick() => {
-                let active_requests = active.load(Relaxed);
-                publisher.set(cache.snapshot(active_requests));
-                if cache.counts != logged
-                    && (logged.batches == 0
-                        || (logged.removals == 0 && cache.counts.removals > 0)
-                        || last_log.elapsed() >= Duration::from_secs(1))
-                {
-                    cache.log(active_requests);
-                    last_log = Instant::now();
-                    logged = cache.counts;
+            _=tick.tick()=>{
+                sample=true;
+                if let Some(source)=&writer && !periodic && waiting.is_none(){
+                    periodic=source.tick().is_ok();
+                    if !periodic {cache.evidence=None;}
                 }
             }
-            incoming = socket.next() => {
-                let before = cache.counts;
-                match incoming {
-                    Some(Ok(message)) if message.iter().map(|f| f.len()).sum::<usize>() <= MAX_BATCH_BYTES => {
-                        match decode_zmq_kv_batch(multipart_message(message)) {
-                            Ok(decoded) => cache.ingest(decoded),
-                            Err(error) => {
-                                cache.invalidate();
-                                tracing::warn!(%error, "Dynamite failed to decode KV batch");
-                            }
-                        }
-                    }
-                    Some(Ok(_)) => {
-                        cache.invalidate();
-                        tracing::warn!("Dynamite rejected an oversized KV batch");
-                    }
-                    _ => {
+            Some(proof)=proofs.next(),if waiting.is_none()=>{
+                if proof.ack.is_none(){periodic=false;}
+                waiting=Some(proof);
+            }
+            incoming=socket.next()=>{
+                let before=cache.counts;
+                let generation=cache.stamp.generation;
+                match incoming{
+                    Some(Ok(message))=>cache.receive(message),
+                    _=>{
                         tracing::warn!("Dynamite KV source ended");
                         break;
                     }
                 }
-                if (before.stores == 0 && cache.counts.stores > 0) || before.gaps != cache.counts.gaps {
-                    publisher.set(cache.snapshot(active.load(Relaxed)));
+                sample=(before.stores==0 && cache.counts.stores>0) || generation!=cache.stamp.generation;
+            }
+        }
+        if cache.stopped || writer.as_ref().is_some_and(|m| !m.healthy()) {
+            tracing::warn!("Dynamite KV source lost continuity");
+            break;
+        }
+        if let Some(mut proof) = waiting.take() {
+            let before = cache.evidence;
+            if let Some(current) = proof
+                .source
+                .as_ref()
+                .filter(|_| Instant::now() < proof.until)
+            {
+                match cache.observe(current) {
+                    Ok(Some(observation)) => {
+                        if let Some(ack) = proof.ack.take() {
+                            sample = true;
+                            let _ = ack.send(observation);
+                        }
+                    }
+                    Ok(None) => waiting = Some(proof),
+                    Err(_) => cache.evidence = None,
                 }
+            } else {
+                cache.evidence = None;
+            }
+            sample |= before != cache.evidence;
+        }
+        if sample {
+            let active_requests = output.active.load(Relaxed);
+            output.load.set(cache.load(active_requests));
+            if cache.counts != logged
+                && (logged.batches == 0
+                    || logged.removals == 0 && cache.counts.removals > 0
+                    || last_log.elapsed() >= Duration::from_secs(1))
+            {
+                cache.log(active_requests);
+                logged = cache.counts;
+                last_log = Instant::now();
             }
         }
     }
 
-    // The old SUB may still hold pre-disconnect messages. Close it and
-    // keep publishing live request counts with an empty, incomplete cache.
-    drop((socket, monitor));
+    // A disconnected socket can still contain pre-disconnect changes.
+    // Keep sampling request load with no cache evidence.
+    drop((socket, monitor, waiting));
     cache.invalidate();
+    cache.stopped = true;
     loop {
-        publisher.set(cache.snapshot(active.load(Relaxed)));
+        output.load.set(cache.load(output.active.load(Relaxed)));
         tokio::select! {
-            _ = shutdown.cancelled() => return,
-            _ = tick.tick() => {}
+            _=shutdown.cancelled()=>return,
+            _=tick.tick()=>{}
         }
     }
 }

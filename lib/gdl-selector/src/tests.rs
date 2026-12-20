@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use gdl_cache::KvBlock;
+use gdl::{ChangeKind, Coverage, Recover, Stamp};
+use gdl_cache::{Edit, KvBlock, SourceKind};
 
 use super::*;
 
@@ -10,17 +11,57 @@ fn cache_reader_uses_only_the_bound_subject() {
     assert!(TwoTier::SUBSCRIBES.is_empty());
 }
 
-#[test]
-fn snapshot_credit_expires_after_two_seconds() {
-    let sample = Arc::new(snapshot(3, 3));
-    let read = |age| {
-        fresh_snapshot(EventValue {
-            value: Arc::clone(&sample),
-            age,
-        })
-    };
-    assert_eq!(read(Duration::from_secs(2)).as_ref(), Some(&sample));
-    assert!(read(Duration::from_secs(2) + Duration::from_nanos(1)).is_none());
+#[derive(Clone)]
+struct Sample {
+    model: String,
+    block_size: u32,
+    active_requests: u32,
+    complete: bool,
+    blocks: Vec<KvBlock>,
+}
+
+impl Sample {
+    fn estimate(&self, query: &mut Prompt<'_>) -> Estimate {
+        let mut index = ResidentIndex::default();
+        let stamp = Stamp {
+            scope: SourceKind::Device.scope(BLOCK_SIZE),
+            generation: 1,
+            attachment: 1,
+            revision: 1,
+            coverage: if self.complete {
+                Coverage::Complete
+            } else {
+                Coverage::Observed
+            },
+        };
+        let edits: Vec<_> = self
+            .blocks
+            .iter()
+            .filter(|row| row.dp_rank == 0)
+            .copied()
+            .map(Edit::Store)
+            .collect();
+        if !edits.is_empty() {
+            ResidentChange {
+                stamp,
+                kind: ChangeKind::Update,
+                edits,
+            }
+            .apply(&mut index)
+            .unwrap();
+        }
+        query.estimate(
+            &self.model,
+            self.block_size,
+            self.active_requests,
+            Some(&index),
+        )
+    }
+}
+
+fn matched_blocks(sample: &Sample) -> usize {
+    let tokens = tokens();
+    sample.estimate(&mut Prompt::new(MODEL, &tokens)).matched
 }
 
 fn first_id() -> InstanceId {
@@ -35,7 +76,7 @@ fn tokens() -> Vec<u32> {
     (0..(3 * BLOCK_SIZE + 1)).collect()
 }
 
-fn snapshot(active_requests: u32, matches: usize) -> KvSnapshot {
+fn snapshot(active_requests: u32, matches: usize) -> Sample {
     let blocks = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default())
         .iter()
         .take(matches)
@@ -47,7 +88,7 @@ fn snapshot(active_requests: u32, matches: usize) -> KvSnapshot {
             tokens_hash: hash.0,
         })
         .collect();
-    KvSnapshot {
+    Sample {
         model: MODEL.to_owned(),
         block_size: BLOCK_SIZE,
         active_requests,
@@ -59,11 +100,9 @@ fn snapshot(active_requests: u32, matches: usize) -> KvSnapshot {
 fn pick(
     turn: usize,
     declined: &[InstanceId],
-    first: Option<KvSnapshot>,
-    second: Option<KvSnapshot>,
+    first: Option<Sample>,
+    second: Option<Sample>,
 ) -> gdl::Result<InstanceId> {
-    let first = first.map(Arc::new);
-    let second = second.map(Arc::new);
     let instances = [second_id(), first_id()];
     let policy = Mutex::new(build_policy().unwrap());
     let winner = choose(
@@ -73,12 +112,12 @@ fn pick(
         &tokens(),
         Instances::new("engine", &instances),
         declined,
-        |id| {
+        |id, query| {
             if id == first_id() {
-                first.clone()
+                first.as_ref().map(|s| s.estimate(query))
             } else {
                 assert_eq!(id, second_id());
-                second.clone()
+                second.as_ref().map(|s| s.estimate(query))
             }
         },
     )?;
@@ -110,80 +149,83 @@ fn high_load_overrides_cache() {
 
 #[test]
 fn gap_wrong_parent_and_wrong_rank_stop_the_prefix() {
-    let hashes = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default());
     let mut gap = snapshot(0, 3);
     gap.blocks.remove(1);
-    assert_eq!(matched_blocks(&gap, &hashes), 1);
+    assert_eq!(matched_blocks(&gap), 1);
 
     let mut wrong_parent = snapshot(0, 3);
     wrong_parent.blocks[1].parent_hash = None;
-    assert_eq!(matched_blocks(&wrong_parent, &hashes), 1);
+    assert_eq!(matched_blocks(&wrong_parent), 1);
 
     let mut wrong_rank = snapshot(0, 3);
     wrong_rank.blocks[1].dp_rank = 1;
-    assert_eq!(matched_blocks(&wrong_rank, &hashes), 1);
+    assert_eq!(matched_blocks(&wrong_rank), 1);
 
     let mut unordered = snapshot(0, 3);
     unordered.blocks.reverse();
-    assert_eq!(matched_blocks(&unordered, &hashes), 3);
+    // Native changes only establish links to a parent already observed.
+    assert_eq!(matched_blocks(&unordered), 1);
+    unordered.blocks.extend(snapshot(0, 3).blocks);
+    assert_eq!(matched_blocks(&unordered), 3);
 }
 
 #[test]
 fn initial_loss_allows_only_observed_rooted_chains() {
-    let hashes = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default());
     let mut partial = snapshot(0, 3);
     partial.complete = false;
     let root = partial.blocks.remove(0);
-    assert_eq!(matched_blocks(&partial, &hashes), 0);
+    assert_eq!(matched_blocks(&partial), 0);
     partial.blocks.push(root);
-    assert_eq!(matched_blocks(&partial, &hashes), 3);
-    partial.blocks[0].tokens_hash ^= 1;
-    assert_eq!(matched_blocks(&partial, &hashes), 1);
+    assert_eq!(matched_blocks(&partial), 1);
+    partial.blocks.rotate_right(1);
+    assert_eq!(matched_blocks(&partial), 3);
+    partial.blocks[1].tokens_hash ^= 1;
+    assert_eq!(matched_blocks(&partial), 1);
 }
 
 #[test]
 fn midstream_gap_cannot_bridge_a_missing_parent_or_rank() {
-    let hashes = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default());
     let before = snapshot(0, 3);
-    assert_eq!(matched_blocks(&before, &hashes), 3);
+    assert_eq!(matched_blocks(&before), 3);
     let mut after = before;
     after.complete = false;
     let mut middle = after.blocks.remove(1);
-    assert_eq!(matched_blocks(&after, &hashes), 1);
+    assert_eq!(matched_blocks(&after), 1);
     middle.dp_rank = 1;
     after.blocks.push(middle);
-    assert_eq!(matched_blocks(&after, &hashes), 1);
+    assert_eq!(matched_blocks(&after), 1);
     after.blocks[2].dp_rank = 0;
-    assert_eq!(matched_blocks(&after, &hashes), 3);
+    assert_eq!(matched_blocks(&after), 2);
+    after.blocks.swap(1, 2);
+    assert_eq!(matched_blocks(&after), 3);
 }
 
 #[test]
 fn skips_cache_credit_for_ineligible_snapshots() {
-    let hashes = compute_block_hash_for_seq(&tokens(), BLOCK_SIZE, Default::default());
     let good = snapshot(0, 3);
     for bad in [
-        KvSnapshot {
+        Sample {
             complete: false,
             blocks: Vec::new(),
             ..good.clone()
         },
-        KvSnapshot {
+        Sample {
             model: "other".to_owned(),
             ..good.clone()
         },
-        KvSnapshot {
+        Sample {
             block_size: 32,
             ..good
         },
     ] {
-        assert_eq!(matched_blocks(&bad, &hashes), 0);
+        assert_eq!(matched_blocks(&bad), 0);
     }
 }
 
 #[test]
 fn cache_credit_requires_a_dynamite_request() {
     let policy = Mutex::new(build_policy().unwrap());
-    let snapshots = [Arc::new(snapshot(3, 3)), Arc::new(snapshot(0, 0))];
+    let snapshots = [snapshot(3, 3), snapshot(0, 0)];
     let instances = [first_id(), second_id()];
     let winner = choose(
         &policy,
@@ -192,7 +234,7 @@ fn cache_credit_requires_a_dynamite_request() {
         &tokens(),
         Instances::new("engine", &instances),
         &[],
-        |id| Some(snapshots[usize::from(id == second_id())].clone()),
+        |id, query| Some(snapshots[usize::from(id == second_id())].estimate(query)),
     )
     .unwrap();
     assert_eq!(winner.id(), second_id());
@@ -212,7 +254,7 @@ fn cold_ties_rotate_and_declined_workers_are_excluded() {
 #[test]
 fn incompatible_profiles_receive_no_cache_credit() {
     let short = snapshot(0, 3);
-    let long = KvSnapshot {
+    let long = Sample {
         block_size: gdl_cache::LONG_BLOCK_SIZE,
         ..snapshot(0, 0)
     };

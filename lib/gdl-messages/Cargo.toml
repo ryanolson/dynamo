@@ -13,6 +13,7 @@ publish = false
 dynamo-frontend-protocols = { workspace = true }
 gdl = { workspace = true }
 serde = { workspace = true }
+gdl-cache = { path = "../gdl-cache" }
 
 [dev-dependencies]
 rmp-serde = { workspace = true }

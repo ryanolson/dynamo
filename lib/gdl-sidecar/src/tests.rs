@@ -3,78 +3,17 @@
 
 mod readiness;
 mod rolling;
+pub(crate) mod subjects;
 
-use super::cache::Cache;
 use super::*;
 use dynamo_backend_common::{FinishReason, PreprocessedRequest, SamplingOptions, StopConditions};
-use dynamo_kv_events::zmq_wire::BlockHashValue;
 use dynamo_kv_hashing::routing::compute_block_hash_for_seq;
-use gdl::Message;
-use gdl_cache::KvBlock;
+use gdl_cache::{EvidenceReader, Observation};
 use gdl_events::MemoryBroker;
-use gdl_model::{MAX_EVENT_BYTES, SubjectKind};
-use gdl_routing::__runtime::{Building, StateSubjects, SubjectType};
-use gdl_routing::EventStream;
+use gdl_messages::{CopyKey, CopyPhase};
+use gdl_routing::__runtime::{Building, StateSubjects};
 use gdl_routing::InstanceId;
-
-#[test]
-fn cache_links_stores_evicts_and_invalidates_on_a_gap() {
-    let mut cache = Cache::new(BLOCK_SIZE);
-    let block = |block_hash, parent_hash| KvBlock {
-        dp_rank: 0,
-        block_hash,
-        parent_hash,
-        tokens_hash: 42,
-    };
-    let stored = [block(11, None), block(22, Some(11))];
-    assert!(cache.observe_sequence(0));
-    cache.store(stored.clone());
-    assert_eq!(cache.snapshot(2).blocks, stored);
-    assert_eq!(cache.snapshot(2).active_requests, 2);
-    assert!(cache.snapshot(2).complete);
-
-    cache.remove(vec![BlockHashValue::Unsigned(11)]);
-    assert_eq!(cache.snapshot(0).blocks, [block(22, Some(11))]);
-
-    assert!(cache.observe_sequence(2));
-    assert!(cache.snapshot(0).blocks.is_empty());
-    cache.store([block(33, None)]);
-    assert!(!cache.snapshot(0).complete);
-    assert_eq!(cache.snapshot(0).blocks, [block(33, None)]);
-    assert!(!cache.observe_sequence(2));
-    assert!(cache.snapshot(0).blocks.is_empty());
-
-    cache.clear();
-    assert!(cache.snapshot(0).complete);
-    assert!(cache.snapshot(0).blocks.is_empty());
-}
-
-#[test]
-fn loss_discards_old_links_and_keeps_new_stores_incomplete() {
-    let mut cache = Cache::new(BLOCK_SIZE);
-    let block = |block_hash, parent_hash| KvBlock {
-        dp_rank: 0,
-        block_hash,
-        parent_hash,
-        tokens_hash: 42,
-    };
-    assert!(cache.observe_sequence(1));
-    cache.store([block(11, None), block(22, Some(11))]);
-    assert!(!cache.snapshot(0).complete);
-    assert_eq!(cache.snapshot(0).blocks.len(), 2);
-
-    assert!(cache.observe_sequence(3));
-    cache.store([block(33, Some(22))]);
-    assert_eq!(cache.snapshot(0).blocks, [block(33, Some(22))]);
-    assert!(cache.observe_sequence(4));
-    cache.store([block(44, None), block(55, Some(44))]);
-    let snapshot = cache.snapshot(0);
-    assert!(!snapshot.complete);
-    assert_eq!(
-        snapshot.blocks,
-        [block(33, Some(22)), block(44, None), block(55, Some(44))]
-    );
-}
+use subjects::{Reports, state};
 
 #[tokio::test]
 async fn kv_subscription_requires_handshake_before_ready() {
@@ -92,32 +31,6 @@ async fn kv_subscription_requires_handshake_before_ready() {
         .await
         .expect("disconnect should fail startup promptly");
     assert!(result.is_err());
-}
-
-#[test]
-fn cache_capacity_fits_the_gdl_frame_and_overflow_invalidates() {
-    let mut cache = Cache::new(BLOCK_SIZE);
-    assert!(cache.observe_sequence(0));
-    cache.store(
-        (u64::MAX - MAX_BLOCKS as u64..u64::MAX).map(|hash| KvBlock {
-            dp_rank: 0,
-            block_hash: hash,
-            parent_hash: Some(u64::MAX),
-            tokens_hash: u64::MAX,
-        }),
-    );
-    let snapshot = cache.snapshot(u32::MAX);
-    assert!(snapshot.complete);
-    assert_eq!(snapshot.blocks.len(), MAX_BLOCKS);
-    assert!(serde_json::to_vec(&snapshot).unwrap().len() + 256 < MAX_EVENT_BYTES);
-    cache.store([KvBlock {
-        dp_rank: 0,
-        block_hash: u64::MAX,
-        parent_hash: None,
-        tokens_hash: u64::MAX,
-    }]);
-    assert!(!cache.snapshot(0).complete);
-    assert_eq!(cache.snapshot(0).blocks.len(), 1);
 }
 
 fn request(tokens: Vec<u32>) -> EngineRequest {
@@ -140,43 +53,19 @@ fn request(tokens: Vec<u32>) -> EngineRequest {
     )
 }
 
-async fn state() -> (
-    EventPublisher<KvSnapshot>,
-    StateSubjects,
-    EventStream<KvSnapshot>,
-) {
-    let _ = tracing_subscriber::fmt().with_test_writer().try_init();
-    let broker = Arc::new(MemoryBroker::default());
-    let mut plane = StateSubjects::new(InstanceId::from_u128(1), Default::default(), None);
-    plane
-        .declare(
-            SubjectType::of::<KvSnapshot>("cache", SubjectKind::State),
-            KvSnapshot::ENCODING,
-            Default::default(),
-            broker.clone(),
-            broker,
-        )
-        .unwrap();
-    let reader = plane.ports("reader", &[], &["cache"]).await.unwrap();
-    let snapshots = Building::router("reader")
-        .events(reader)
-        .scope(async { EventStream::<KvSnapshot>::take("cache").unwrap() })
-        .await;
-    plane.ready().await.unwrap();
-    let ports = plane.ports("sidecar", &["cache"], &[]).await.unwrap();
-    let publisher = Building::router("sidecar")
-        .events(ports)
-        .scope(async { EventPublisher::current("cache").unwrap() })
-        .await;
-    (publisher, plane, snapshots)
+fn component() -> (MockerConfig, Arc<WriterProgress>) {
+    let config = MockerConfig::default();
+    let progress = config.progress.clone();
+    (config, progress)
 }
 
-async fn native_mocker() -> (Sidecar, StateSubjects, EventStream<KvSnapshot>) {
-    let (cache, plane, snapshots) = state().await;
+async fn native_mocker() -> (Sidecar, StateSubjects, Reports) {
+    let ((worker_load, resident), plane, snapshots) = state().await;
     let sidecar = Sidecar::build(
         SidecarConfig {
             grpc_endpoint: None,
-            cache,
+            worker_load,
+            resident,
         },
         (),
     )
@@ -255,7 +144,7 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
     assert_eq!(sidecar.active.load(Relaxed), 0);
     let sample = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let snapshot = snapshots.next().await.unwrap().unwrap().value;
+            let snapshot = snapshots.next().await.unwrap();
             if snapshot.active_requests == 0
                 && let Some(root) = snapshot
                     .blocks
@@ -278,9 +167,10 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
     let heartbeat = tokio::time::timeout(Duration::from_secs(3), snapshots.next())
         .await
         .unwrap()
-        .unwrap()
         .unwrap();
-    assert_eq!(heartbeat.value, sample);
+    assert!(heartbeat.observation > sample.observation);
+    assert_eq!(heartbeat.blocks, sample.blocks);
+    assert_eq!(heartbeat.active_requests, sample.active_requests);
 
     let warm = request((warm_start..warm_start + BLOCK_SIZE * 2 + 1).collect());
     let last = sidecar
@@ -327,7 +217,7 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
             assert_eq!(reply.0.finish_reason, Some(FinishReason::Length));
         }
         loop {
-            let snapshot = snapshots.next().await.unwrap().unwrap().value;
+            let snapshot = snapshots.next().await.unwrap();
             if snapshot.blocks.len() >= MAX_BLOCKS - 64
                 && snapshot.blocks.iter().any(|b| b.tokens_hash == newest_hash)
                 && snapshot.blocks.iter().all(|b| b.tokens_hash != first_hash)
@@ -346,7 +236,7 @@ async fn sink_streams_native_grpc_and_publishes_real_cache_state() {
         .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let snapshot = snapshots.next().await.unwrap().unwrap().value;
+            let snapshot = snapshots.next().await.unwrap();
             if snapshot.active_requests == 1 {
                 break;
             }
@@ -415,6 +305,7 @@ async fn rollover(prepare: bool) {
     struct Relay {
         target: Arc<Mocker>,
         receipts: Mutex<Vec<Receipt>>,
+        proofs: Mutex<Vec<(CopyKey, Observation)>>,
     }
 
     impl Unary for Relay {
@@ -422,38 +313,74 @@ async fn rollover(prepare: bool) {
         type Resp = MockerReply;
 
         async fn call(&self, cx: &Cx, request: MockerRequest) -> gdl::Result<MockerReply> {
-            let MockerRequest::Import { ref source, .. } = request else {
+            let MockerRequest::Import {
+                ref source,
+                transfer: attempt,
+                ref blocks,
+            } = request
+            else {
                 panic!("unexpected relay request")
             };
             assert_eq!(source, &InstanceId::from_u128(1).to_string());
+            let mut sent = blocks.iter().map(|b| b.hash).collect::<Vec<_>>();
+            sent.sort_unstable();
             let reply = self.target.call(cx, request).await?;
-            let MockerReply::Imported { blocks, sequences } = reply else {
+            let MockerReply::Imported {
+                transfer,
+                ref covered,
+                observed: Some(proof),
+                sequences,
+            } = reply
+            else {
                 panic!("missing receipt")
             };
+            assert_eq!(transfer, attempt);
+            assert_eq!(covered, &sent);
+            assert_eq!(
+                transfer.phase.name(),
+                cx.meta()
+                    .get("dynamite-phase")
+                    .map_or("leave", String::as_str)
+            );
+            let mut proofs = self.proofs.lock().unwrap();
+            if let Some((prior, before)) = proofs.last() {
+                assert_ne!(prior.attempt, transfer.attempt);
+                assert!(proof.id > before.id);
+                if transfer.phase == CopyPhase::Prepare {
+                    assert_eq!(proof.cursor, before.cursor);
+                    assert_eq!(proof.stamp, before.stamp);
+                }
+            }
+            proofs.push((transfer, proof));
             self.receipts.lock().unwrap().push((
                 cx.meta().get("dynamite-phase").cloned(),
-                blocks,
+                covered.len() as u32,
                 sequences,
             ));
             Ok(reply)
         }
     }
 
-    let a = Arc::new(Mocker::build(MockerConfig::default(), ()).await.unwrap());
-    let c = Arc::new(Mocker::build(MockerConfig::default(), ()).await.unwrap());
+    let (config_a, progress_a) = component();
+    let (config_c, progress_c) = component();
+    let a = Arc::new(Mocker::build(config_a, ()).await.unwrap());
+    let c = Arc::new(Mocker::build(config_c, ()).await.unwrap());
     let relay = Arc::new(Relay {
+        proofs: Mutex::default(),
         target: c.clone(),
         receipts: Mutex::default(),
     });
-    let build = |mocker, relay, handoff| async move {
-        let (cache, plane, snapshots) = state().await;
+    let build = |mocker, progress, relay, handoff| async move {
+        let ((worker_load, resident), plane, snapshots) = state().await;
         let hooks = Lifecycle::new();
         let sink = Building::router("sidecar")
             .lifecycle(hooks.clone())
             .scope(async {
                 ManagedSidecar::build(
                     ManagedSidecarConfig {
-                        cache,
+                        progress,
+                        worker_load,
+                        resident,
                         mocker: UnaryClient::local(mocker),
                         relay: UnaryClient::local(relay),
                         handoff,
@@ -467,8 +394,9 @@ async fn rollover(prepare: bool) {
         sink.ready().await.unwrap();
         (sink, hooks, plane, snapshots)
     };
-    let (a, hooks, _a_plane, _) = build(a, relay.clone(), None).await;
-    let (c, disabled, _c_plane, mut snapshots) = build(c, relay.clone(), Some(false)).await;
+    let (a, hooks, _a_plane, _) = build(a, progress_a, relay.clone(), None).await;
+    let (c, disabled, _c_plane, mut snapshots) =
+        build(c, progress_c, relay.clone(), Some(false)).await;
     assert!(disabled.take_triggers().is_empty());
     assert!(disabled.close().is_empty());
     let (b, _b_plane, _) = native_mocker().await;
@@ -484,16 +412,7 @@ async fn rollover(prepare: bool) {
     assert_eq!(copy.name(), "kv-copy");
     let [hook] = hooks.close().try_into().ok().unwrap();
     let fence = Fence::new(InstanceId::from_u128(1), None);
-    assert!(
-        snapshots
-            .next()
-            .await
-            .unwrap()
-            .unwrap()
-            .value
-            .blocks
-            .is_empty()
-    );
+    assert!(snapshots.next().await.unwrap().blocks.is_empty());
     let mut expected = Vec::new();
     if prepare {
         let trigger = |revision, cx| {
@@ -529,7 +448,7 @@ async fn rollover(prepare: bool) {
         }
         timeout(Duration::from_secs(5), async {
             loop {
-                let view = snapshots.next().await.unwrap().unwrap().value;
+                let view = snapshots.next().await.unwrap();
                 if view.complete && view.blocks.len() == 3 {
                     break;
                 }
@@ -567,7 +486,7 @@ async fn rollover(prepare: bool) {
     // No inference on C until its own ZMQ stream has populated the GDL snapshot.
     let image = timeout(Duration::from_secs(5), async {
         loop {
-            let next = snapshots.next().await.unwrap().unwrap().value;
+            let next = snapshots.next().await.unwrap();
             if next.blocks.len() == count as usize {
                 break next;
             }
@@ -599,8 +518,10 @@ async fn rollover(prepare: bool) {
 
 #[tokio::test]
 async fn unsupported_block_sizes_and_mixed_images_fail_before_activation() {
-    let config =
-        |size: u32| serde_json::from_value(serde_json::json!({"block_size": size})).unwrap();
+    let config = |size: u32| MockerConfig {
+        block_size: Some(size),
+        ..Default::default()
+    };
     for size in [0, 32, 2048] {
         assert!(Mocker::build(config(size), ()).await.is_err());
     }
@@ -609,10 +530,15 @@ async fn unsupported_block_sizes_and_mixed_images_fail_before_activation() {
         let block = |hash, len| gdl_messages::ResidentBlock {
             hash,
             parent: None,
+            detached: false,
             tokens: vec![42; len],
         };
         let request = MockerRequest::Import {
             source: "a".into(),
+            transfer: CopyKey {
+                phase: CopyPhase::Leave,
+                attempt: 1,
+            },
             blocks: vec![block(1, 1024), block(2, size)],
         };
         assert!(c.call(&Cx::new(), request).await.is_err());

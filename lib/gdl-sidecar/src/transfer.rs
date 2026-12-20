@@ -3,22 +3,21 @@
 
 //! Best-effort copy of idle CPU mocker state. The source remains intact.
 //! Only full rank-zero device blocks are represented. A receipt measures
-//! residency at the destination publisher, before asynchronous ZMQ delivery.
+//! exact linked paths at an observed, locally applied native position.
 //! Each destination has one simulated 50 GiB/s link. Its serialized imports
 //! pay for fresh KV between reservation and activation. `transfer_ns` is the
 //! modeled payload time, excluding scheduling, control RPCs and ZMQ delivery.
 //! `transfer_wait_ns` measures time in the timers, including wakeup latency.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::Arc;
 use std::time::Duration;
 
-use dynamo_kv_events::{event::KvCacheEventData, residency::StorageTier};
-use dynamo_mocker::common::protocols::{KvTransferTimingMode, RawKvEvent, RawKvEventSink};
+use dynamo_mocker::common::protocols::KvTransferTimingMode;
 use dynamo_mocker::common::utils::{prefill_handoff_transfer_timing, sleep_precise};
-use dynamo_mocker::services::zmq_events::ZmqKvEventSink;
 use gdl::{Cx, Error, Result};
-use gdl_messages::{MockerReply, MockerRequest, ResidentBlock};
+use gdl_messages::{CopyKey, CopyPhase, MockerReply, MockerRequest, ResidentBlock};
 use gdl_routing::{Handoff, Leave, LeaveCause, Trigger, TriggerOutcome, UnaryClient};
 use tokio::time::Instant;
 
@@ -45,101 +44,24 @@ fn transfer_delay(missing: usize) -> Duration {
 
 type Image = BTreeMap<u64, ResidentBlock>;
 
-pub(super) struct Mirror {
-    image: Mutex<Image>,
-    block_size: usize,
-}
-
-impl Mirror {
-    pub fn new(block_size: u32) -> Self {
-        Self {
-            image: Mutex::default(),
-            block_size: block_size as usize,
-        }
-    }
-
-    pub fn export(&self) -> Result<Vec<ResidentBlock>> {
-        Ok(self
-            .image
-            .lock()
-            .map_err(node_error)?
-            .values()
-            .cloned()
-            .collect())
-    }
-
-    fn apply(&self, events: &[RawKvEvent]) -> anyhow::Result<()> {
-        let mut image = self
-            .image
-            .lock()
-            .map_err(|_| anyhow::anyhow!("KV mirror poisoned"))?;
-        for event in events {
-            if event.storage_tier != StorageTier::Device {
-                continue;
-            }
-            match &event.event.data {
-                KvCacheEventData::Stored(store) => {
-                    let ids = event.block_token_ids.as_deref().unwrap_or_default();
-                    anyhow::ensure!(ids.len() == store.blocks.len(), "missing block tokens");
-                    anyhow::ensure!(
-                        ids.iter().all(|tokens| tokens.len() == self.block_size),
-                        "invalid native KV block length"
-                    );
-                    let mut parent = store.parent_hash.map(|hash| hash.0);
-                    for (block, tokens) in store.blocks.iter().zip(ids) {
-                        let hash = block.block_hash.0;
-                        image.insert(
-                            hash,
-                            ResidentBlock {
-                                hash,
-                                parent,
-                                tokens: tokens.to_vec(),
-                            },
-                        );
-                        parent = Some(hash);
-                    }
-                }
-                KvCacheEventData::Removed(remove) => {
-                    for hash in &remove.block_hashes {
-                        image.remove(&hash.0);
-                    }
-                }
-                KvCacheEventData::Cleared => image.clear(),
-            }
-        }
-        anyhow::ensure!(image.len() <= MAX_BLOCKS, "KV mirror exceeds capacity");
-        Ok(())
-    }
-}
-
-pub(super) struct Observed {
-    pub mirror: Arc<Mirror>,
-    pub zmq: ZmqKvEventSink,
-}
-
-impl RawKvEventSink for Observed {
-    fn publish(&self, event: RawKvEvent) -> anyhow::Result<()> {
-        self.publish_batch(vec![event])
-    }
-
-    fn publish_batch(&self, events: Vec<RawKvEvent>) -> anyhow::Result<()> {
-        let observed = self.mirror.apply(&events);
-        self.zmq.publish_batch(events)?;
-        observed
-    }
-}
+mod mirror;
+pub(super) use mirror::Mirror;
 
 /// One path per leaf, longest first with a stable tie break. Missing parents
 /// are possible after eviction. Never turn a surviving suffix into a root.
 fn paths(image: &Image) -> Vec<Vec<u64>> {
-    let parents: BTreeSet<_> = image.values().filter_map(|b| b.parent).collect();
+    let parents: BTreeSet<_> = image
+        .values()
+        .filter(|b| !b.detached)
+        .filter_map(|b| b.parent)
+        .collect();
     let mut paths = Vec::new();
     for leaf in image.keys().filter(|hash| !parents.contains(hash)) {
         let mut path = Vec::new();
         let mut next = Some(*leaf);
         while let Some(hash) = next {
             let Some(block) = image.get(&hash) else { break };
-            if path.len() == image.len() {
+            if block.detached || path.len() == image.len() {
                 break;
             }
             path.push(hash);
@@ -181,8 +103,12 @@ impl Mocker {
         &self,
         cx: &Cx,
         source: &str,
+        transfer: CopyKey,
         blocks: Vec<ResidentBlock>,
     ) -> Result<MockerReply> {
+        if transfer.attempt == 0 || transfer.phase.name() != phase(cx) {
+            return Err(Error::node("invalid KV transfer attempt"));
+        }
         let exported = blocks.len();
         if exported > MAX_BLOCKS {
             return Err(Error::node("oversized KV image"));
@@ -216,20 +142,21 @@ impl Mocker {
         // Recheck the whole set after the last activation. A later sequence
         // can evict an earlier one. Only count uninterrupted resident prefixes.
         cx.check()?;
-        let resident = self.mirror.image.lock().map_err(node_error)?;
-        let mut covered = BTreeSet::new();
-        let mut sequences = 0;
-        for path in paths {
-            let prefix = path
-                .iter()
-                .take_while(|hash| resident.get(hash) == image.get(hash));
-            let mut count = 0;
-            for hash in prefix {
-                covered.insert(*hash);
-                count += 1;
-            }
-            sequences += u32::from(count == path.len());
-        }
+        let mirror::Coverage {
+            covered,
+            sequences,
+            proof,
+        } = self.mirror.confirm(&image, &paths)?;
+        let observed = match proof {
+            Some(reply) => Some(
+                tokio::time::timeout(Duration::from_secs(2), reply)
+                    .await
+                    .map_err(|_| Error::node("post-import observation timed out"))?
+                    .map_err(|_| Error::node("destination did not observe the imported cache"))?,
+            ),
+            None => None,
+        };
+        cx.check()?;
         let blocks = covered.len() as u32;
         tracing::info!(
             source,
@@ -245,7 +172,12 @@ impl Mocker {
             phase = phase(cx),
             "Dynamite KV import"
         );
-        Ok(MockerReply::Imported { blocks, sequences })
+        Ok(MockerReply::Imported {
+            transfer,
+            observed,
+            covered,
+            sequences,
+        })
     }
 }
 
@@ -335,15 +267,39 @@ async fn transfer(cx: &Cx, source: &str, local: Client, relay: Client) -> Result
         return Ok(Handoff::Nothing);
     }
     let block_size = blocks[0].tokens.len() as u64;
+    let key = CopyKey {
+        attempt: rand::random::<u64>().max(1),
+        phase: if phase(cx) == "prepare" {
+            CopyPhase::Prepare
+        } else {
+            CopyPhase::Leave
+        },
+    };
+    let expected: BTreeSet<_> = blocks.iter().map(|block| block.hash).collect();
     let request = MockerRequest::Import {
+        transfer: key,
         source: source.into(),
         blocks,
     };
-    let MockerReply::Imported { blocks, sequences } = relay.call(cx, request).await? else {
+    let MockerReply::Imported {
+        transfer,
+        observed,
+        covered,
+        sequences,
+    } = relay.call(cx, request).await?
+    else {
         return Err(Error::node("missing KV receipt"));
     };
     cx.check()?;
-    let moved = u64::from(blocks);
+    if transfer != key
+        || !covered.is_empty() && observed.is_none()
+        || !covered.windows(2).all(|p| p[0] < p[1])
+        || !covered.iter().all(|hash| expected.contains(hash))
+        || sequences as usize > covered.len()
+    {
+        return Err(Error::node("mismatched KV receipt"));
+    }
+    let moved = covered.len() as u64;
     let left = exported
         .checked_sub(moved)
         .ok_or_else(|| Error::node("invalid KV receipt"))?;
@@ -374,6 +330,7 @@ mod tests {
 
     fn block(hash: u64, parent: Option<u64>) -> ResidentBlock {
         ResidentBlock {
+            detached: false,
             hash,
             parent,
             tokens: vec![42; 16],

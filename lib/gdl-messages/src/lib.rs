@@ -53,8 +53,39 @@ pub struct EngineReply(pub LLMEngineOutput);
 pub struct ResidentBlock {
     pub hash: u64,
     pub parent: Option<u64>,
+    /// This parent was absent or evicted before the image was exported.
+    pub detached: bool,
     /// Exactly one physical block. The destination validates the entire image before import.
     pub tokens: Vec<u32>,
+}
+
+/// Physical capacity of the Dynamite Mocker and the largest transfer it accepts.
+/// The routing index has its own independent bound.
+pub const MOCK_CACHE_BLOCKS: usize = 512;
+
+/// The source starts a new attempt for each prepare or leave, even for
+/// an unchanged prefix. A delayed response must name that same attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CopyKey {
+    pub phase: CopyPhase,
+    pub attempt: u64,
+}
+
+/// Prepare can warm a peer while serving. Leave verifies the final copy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum CopyPhase {
+    Prepare,
+    Leave,
+}
+
+impl CopyPhase {
+    /// Phase carried in the relay's request metadata.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Prepare => "prepare",
+            Self::Leave => "leave",
+        }
+    }
 }
 
 /// Private worker control traffic. Only Import crosses the front relay.
@@ -65,6 +96,7 @@ pub enum MockerRequest {
     Export,
     Import {
         source: String,
+        transfer: CopyKey,
         blocks: Vec<ResidentBlock>,
     },
 }
@@ -74,9 +106,12 @@ pub enum MockerRequest {
 pub enum MockerReply {
     Endpoint(String),
     Exported(Vec<ResidentBlock>),
-    /// Unique resident blocks and complete root-to-leaf paths after import.
+    /// Covered identities are a subset of the requested image, including
+    /// every ancestor. Only an empty result may omit destination evidence.
     Imported {
-        blocks: u32,
+        transfer: CopyKey,
+        observed: Option<gdl_cache::Observation>,
+        covered: Vec<u64>,
         sequences: u32,
     },
 }

@@ -10,4 +10,14 @@ publish = false
 
 [dependencies]
 gdl.workspace = true
+gdl-routing.workspace = true
 serde.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+dynamo-kv-events.workspace = true
+dynamo-kv-hashing.workspace = true
+dynamo-kv-indexer.workspace = true
+rmp-serde.workspace = true
+tokio = { workspace = true, features=["test-util"] }
+tokio-util.workspace = true

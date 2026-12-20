@@ -20,3 +20,4 @@ gdl.workspace = true
 gdl-cache = { path = "../gdl-cache" }
 gdl-messages = { path = "../gdl-messages" }
 gdl-routing.workspace = true
+serde.workspace = true

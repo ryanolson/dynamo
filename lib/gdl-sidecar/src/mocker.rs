@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::transfer::{Mirror, Observed};
+use crate::transfer::Mirror;
 use dynamo_backend_common::transport::DEFAULT_MAX_GRPC_MESSAGE_SIZE;
 use dynamo_mocker::common::protocols::MockerConfig;
 use dynamo_vllm::proto::{control_server::ControlServer, inference_server::InferenceServer};
@@ -44,7 +44,7 @@ impl Server {
             },
             args,
             |zmq| match mirror {
-                Some(mirror) => Arc::new(Observed { mirror, zmq }),
+                Some(mirror) => mirror.connect(zmq),
                 None => Arc::new(zmq),
             },
         )

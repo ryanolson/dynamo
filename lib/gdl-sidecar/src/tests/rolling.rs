@@ -5,10 +5,13 @@
 //! each copy but becomes eligible only after its cache appears at the selector.
 //! The local relay stands in for placement. All inference uses native gRPC.
 
+use super::subjects::{plane, readers, writers};
 use super::*;
+use gdl::Message;
+use gdl_cache::{CLOCK_UNCERTAINTY_MS, KvBlock};
 use gdl_routing::{
     __runtime::{Erased, LeaveParts, TriggerParts, Typed},
-    Fence, Handoff, Instances, LatestEvents, Leave, LeaveCause, Routing, Trigger, TriggerOutcome,
+    Fence, Handoff, Instances, Leave, LeaveCause, Routing, Trigger, TriggerOutcome,
 };
 use gdl_selector::{TwoTier, TwoTierSettings};
 use std::{cell::Cell, sync::OnceLock};
@@ -17,26 +20,12 @@ use tokio::time::{Instant, timeout};
 const BOUND: Duration = Duration::from_secs(30);
 const PREFIX: u32 = 224;
 
-fn plane(id: InstanceId, broker: &Arc<MemoryBroker>) -> StateSubjects {
-    let mut plane = StateSubjects::new(id, Default::default(), None);
-    plane
-        .declare(
-            SubjectType::of::<KvSnapshot>("cache", SubjectKind::State),
-            KvSnapshot::ENCODING,
-            Default::default(),
-            broker.clone(),
-            broker.clone(),
-        )
-        .unwrap();
-    plane
-}
-
 // Pin the same destination for prepare and leave. Require all source hashes
 // at the subscriber even when user decodes concurrently add other blocks.
 struct Relay {
     target: OnceLock<(InstanceId, Arc<Mocker>)>,
     prepared: OnceLock<usize>,
-    latest: LatestEvents<KvSnapshot>,
+    latest: EvidenceReader,
 }
 
 impl Unary for Relay {
@@ -45,22 +34,61 @@ impl Unary for Relay {
 
     async fn call(&self, cx: &Cx, request: MockerRequest) -> gdl::Result<MockerReply> {
         let (id, mocker) = self.target.get().unwrap();
-        let MockerRequest::Import { ref blocks, .. } = request else {
+        let MockerRequest::Import {
+            ref blocks,
+            transfer: attempt,
+            ..
+        } = request
+        else {
             panic!("expected import")
         };
-        let hashes: Vec<_> = blocks.iter().map(|b| b.hash).collect();
+        let expected: Vec<_> = blocks
+            .iter()
+            .map(|b| {
+                assert!(!b.detached);
+                KvBlock {
+                    dp_rank: 0,
+                    block_hash: b.hash,
+                    parent_hash: b.parent,
+                    tokens_hash: compute_block_hash_for_seq(
+                        &b.tokens,
+                        b.tokens.len() as u32,
+                        Default::default(),
+                    )[0]
+                    .0,
+                }
+            })
+            .collect();
+        let mut hashes: Vec<_> = blocks.iter().map(|b| b.hash).collect();
+        hashes.sort_unstable();
         let start = Instant::now();
         let reply = mocker.call(cx, request).await?;
         let imported = start.elapsed();
+        let MockerReply::Imported {
+            ref covered,
+            observed: Some(observed),
+            transfer,
+            ..
+        } = reply
+        else {
+            panic!("no post-import proof");
+        };
+        assert_eq!(transfer, attempt);
+        assert_eq!(&hashes, covered);
         let mut latest = self.latest.clone();
-        while !latest.of(*id).is_some_and(|view| {
-            view.value.complete
-                && hashes
-                    .iter()
-                    .all(|hash| view.value.blocks.iter().any(|b| b.block_hash == *hash))
-        }) {
-            assert!(latest.changed().await);
-        }
+        latest
+            .confirm(
+                cx,
+                Instant::now() + Duration::from_secs(2),
+                *id,
+                observed,
+                |index| expected.iter().all(|b| index.contains_path_to(*b)),
+            )
+            .await?;
+        assert_eq!(
+            latest.get(*id).unwrap().load.watermark.coverage,
+            gdl::Coverage::Complete
+        );
         let phase = cx
             .meta()
             .get("dynamite-phase")
@@ -89,37 +117,37 @@ struct Worker {
 
 impl Worker {
     async fn start(n: u128, front: &Front) -> Self {
-        Self::configured(n, front, serde_json::json!({}), None).await
+        Self::configured(n, front, None, None).await
     }
 
     async fn configured(
         n: u128,
         front: &Front,
-        settings: serde_json::Value,
+        block_size: Option<u32>,
         handoff: Option<bool>,
     ) -> Self {
         let id = InstanceId::from_u128(n);
         front.plane.roster().join(id);
         let plane = plane(id, &front.broker);
-        let ports = plane.ports("sidecar", &["cache"], &[]).await.unwrap();
-        let mocker = Arc::new(
-            Mocker::build(serde_json::from_value(settings).unwrap(), ())
-                .await
-                .unwrap(),
-        );
+        let ports = writers(&plane).await;
+        let (mut config, progress) = component();
+        config.block_size = block_size;
+        let mocker = Arc::new(Mocker::build(config, ()).await.unwrap());
         let relay = Arc::new(Relay {
             target: OnceLock::new(),
             prepared: OnceLock::new(),
             latest: front.latest.clone(),
         });
         let hooks = Lifecycle::new();
-        let sink = Building::router("sidecar")
+        let sink = Building::new("sidecar")
             .events(ports)
             .lifecycle(hooks.clone())
             .scope(async {
                 ManagedSidecar::build(
                     ManagedSidecarConfig {
-                        cache: EventPublisher::current("cache").unwrap(),
+                        progress,
+                        worker_load: EventPublisher::current("worker_load").unwrap(),
+                        resident: RebuildPublisher::current("resident").unwrap(),
                         mocker: UnaryClient::local(mocker.clone()),
                         relay: UnaryClient::local(relay.clone()),
                         handoff,
@@ -183,7 +211,7 @@ impl Worker {
 struct Front {
     broker: Arc<MemoryBroker>,
     plane: StateSubjects,
-    latest: LatestEvents<KvSnapshot>,
+    latest: EvidenceReader,
     selector: Typed<TwoTier>,
     round: Cell<u32>,
 }
@@ -192,14 +220,14 @@ impl Front {
     async fn new() -> Self {
         let broker = Arc::new(MemoryBroker::default());
         let plane = plane(InstanceId::from_u128(99), &broker);
-        let ports = plane.ports("front", &[], &["cache"]).await.unwrap();
-        let latest = Building::router("front")
-            .events(ports)
-            .scope(async { LatestEvents::<KvSnapshot>::take("cache").unwrap() })
-            .await;
+        let (worker_load, resident) = readers(&plane).await;
+        let latest =
+            EvidenceReader::new(worker_load.clone(), resident.clone(), CLOCK_UNCERTAINTY_MS);
         let selector = TwoTier::build(
             TwoTierSettings {
-                cache: latest.clone(),
+                worker_load,
+                resident,
+                clock_uncertainty_ms: None,
             },
             (),
         )
@@ -309,10 +337,10 @@ async fn two_successive_replacements_keep_both_streams_warm() {
         assert_eq!(front.pair(workers.each_ref()).await, [0, 0]);
         let mut latest = front.latest.clone();
         for worker in &workers {
-            while !latest
-                .of(worker.id)
-                .is_some_and(|view| view.value.complete && view.value.blocks.len() >= 14)
-            {
+            while !latest.get(worker.id).is_some_and(|view| {
+                view.load.watermark.coverage == gdl::Coverage::Complete
+                    && view.index().is_some_and(|index| index.len() >= 14)
+            }) {
                 assert!(latest.changed().await);
             }
         }
@@ -350,9 +378,9 @@ async fn long_histories_survive_prepare_and_a_32k_leave_delta() {
     // Each individual transfer still uses BOUND.
     timeout(Duration::from_secs(90), async {
         let front = Front::new().await;
-        let settings = serde_json::json!({"block_size": 1024});
-        let a = Worker::configured(1, &front, settings.clone(), None).await;
-        let b = Worker::configured(2, &front, settings.clone(), Some(false)).await;
+        let settings = Some(1024);
+        let a = Worker::configured(1, &front, settings, None).await;
+        let b = Worker::configured(2, &front, settings, Some(false)).await;
         let history = |id| vec![id; 16_384 + 9];
         for id in 0..24 {
             let cold = tokio::join!(
@@ -367,11 +395,11 @@ async fn long_histories_survive_prepare_and_a_32k_leave_delta() {
             assert!(image.iter().all(|block| block.tokens.len() == 1024));
         }
 
-        let c = Worker::configured(3, &front, settings.clone(), None).await;
+        let c = Worker::configured(3, &front, settings, None).await;
         let start = Instant::now();
         a.prepare(&c).await;
         assert!(start.elapsed() >= Duration::from_millis(2400));
-        assert_eq!(front.latest.of(c.id).unwrap().value.block_size, 1024);
+        assert_eq!(front.latest.get(c.id).unwrap().load.block_size, 1024);
 
         // A whole new sequence arrived after pre-copy. The relay waits for
         // all 416 native stores to reach the front before C serves any chat.
@@ -380,7 +408,7 @@ async fn long_histories_survive_prepare_and_a_32k_leave_delta() {
         a.retire().await;
         front.plane.roster().leave(a.id);
         drop(a);
-        assert_eq!(front.latest.of(c.id).unwrap().value.blocks.len(), 416);
+        assert_eq!(front.latest.get(c.id).unwrap().index().unwrap().len(), 416);
         for id in 0..24 {
             let warm = tokio::join!(
                 front.route([&c, &b], Some(0), history(1000 + id)),

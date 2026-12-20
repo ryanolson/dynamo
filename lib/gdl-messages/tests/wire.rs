@@ -49,9 +49,17 @@ fn rollover_messages_preserve_block_identity() {
     use gdl_messages::{MockerReply, MockerRequest};
     for size in [16, 1024] {
         round_trip::<MockerRequest>(
-            json!({"Import":{"source":"a","blocks":[{"hash":u64::MAX,"parent":null,"tokens": (vec![42u32; size])}]}}),
+            json!({"Import":{"source":"a","transfer":{"attempt":4660,"phase":"Prepare"},"blocks":[{"hash":u64::MAX,"parent":null,"detached":false,"tokens": (vec![42u32; size])}]}}),
             "Import",
         );
     }
-    round_trip::<MockerReply>(json!({"Imported":{"blocks":1,"sequences":1}}), "Imported");
+    round_trip::<MockerReply>(
+        json!({"Imported":{
+           "covered":[u64::MAX],"sequences":1,"transfer":{"attempt":4660,"phase":"Leave"},
+           "observed":{"id":209,"captured_ms":1200,"cursor":0,"stamp":{
+               "scope":100,"attachment":341,"generation":2,"revision":10,"coverage":"Observed"
+           }}
+        }}),
+        "Imported",
+    );
 }
