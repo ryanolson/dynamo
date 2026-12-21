@@ -5331,8 +5331,8 @@ checksum = "1d758ba1b47b00caf47f24925c0074ecb20d6dfcffe7f6d53395c0465674841a"
 
 [[package]]
 name = "gdl"
-version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+version = "0.2.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "futures",
  "gdl-macros",
@@ -5350,7 +5350,7 @@ dependencies = [
 [[package]]
 name = "gdl-attrs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "gdl-schema",
  "proc-macro2",
@@ -5375,7 +5375,7 @@ dependencies = [
 [[package]]
 name = "gdl-events"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -5387,7 +5387,7 @@ dependencies = [
 [[package]]
 name = "gdl-ext"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "bytes",
  "futures",
@@ -5418,7 +5418,7 @@ dependencies = [
 [[package]]
 name = "gdl-macros"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "gdl-attrs",
  "gdl-schema",
@@ -5429,8 +5429,8 @@ dependencies = [
 
 [[package]]
 name = "gdl-message"
-version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+version = "0.2.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "gdl-macros",
  "gdl-schema",
@@ -5453,8 +5453,8 @@ dependencies = [
 
 [[package]]
 name = "gdl-model"
-version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+version = "0.2.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "gdl-schema",
  "serde",
@@ -5465,8 +5465,8 @@ dependencies = [
 
 [[package]]
 name = "gdl-routing"
-version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+version = "0.2.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "arc-swap",
  "crossbeam-utils",
@@ -5489,7 +5489,7 @@ dependencies = [
 [[package]]
 name = "gdl-schema"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=8b2689becf3759da1efd0d495a3d4d26174d02d4#8b2689becf3759da1efd0d495a3d4d26174d02d4"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=1396dba1995fb41a1652f0c34545008c48c2026b#1396dba1995fb41a1652f0c34545008c48c2026b"
 dependencies = [
  "serde",
 ]

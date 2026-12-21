@@ -7,7 +7,18 @@ use super::*;
 use dynamo_kv_events::zmq_wire::KvEventBatch;
 use gdl::Recover;
 use gdl_cache::{DEFAULT_BLOCK_SIZE as SIZE, ResidentIndex};
+use gdl_routing::{LiveCopy, RecoveryCause};
 use serde_json::json;
+
+fn receipt(change: &ResidentChange, live: LiveCopy) -> Result<Committed<Cut>, ManagedAppendError> {
+    Ok(Committed {
+        position: Cut {
+            sequence: 1,
+            stamp: change.stamp,
+        },
+        live,
+    })
+}
 
 fn batch(cursor: u64, events: Vec<RawKvEvent>) -> DecodedZmqKvBatch {
     DecodedZmqKvBatch {
@@ -52,7 +63,7 @@ fn only_rank_zero_consumes_its_numbers_and_filtered_batches_keep_the_same_cut() 
     let mut index = ResidentIndex::default();
     let mut cache = Cache::new(SIZE, 4, true, |c| {
         c.apply(&mut index).unwrap();
-        Append::Sent
+        receipt(&c, LiveCopy::Queued)
     });
     let proof = cache.observe(&native(1, None)).unwrap().unwrap();
     assert!(proof.cursor.is_none());
@@ -79,7 +90,7 @@ fn loss_of_event_zero_or_a_removal_discards_prior_links_and_preserves_only_obser
     let mut index = ResidentIndex::default();
     let mut cache = Cache::new(SIZE, 4, true, |c| {
         c.apply(&mut index).unwrap();
-        Append::Sent
+        receipt(&c, LiveCopy::Queued)
     });
     cache.ingest(batch(1, vec![store(11, None, 1), store(22, Some(11), 2)]));
     let first = cache.load(0).watermark;
@@ -103,7 +114,7 @@ fn loss_of_event_zero_or_a_removal_discards_prior_links_and_preserves_only_obser
 
 #[test]
 fn the_writer_barrier_resolves_at_exactly_its_committed_batch() {
-    let mut cache = Cache::new(SIZE, 7, true, |_| Append::Dropped);
+    let mut cache = Cache::new(SIZE, 7, true, |c| receipt(&c, LiveCopy::SkippedFull));
     let first = native(2, Some(0));
     assert!(cache.observe(&first).unwrap().is_none());
     cache.ingest(batch(0, vec![store(7, None, 1), store(8, Some(7), 2)]));
@@ -122,7 +133,7 @@ fn a_recreated_parent_cannot_restore_a_previously_evicted_link() {
     let mut index = ResidentIndex::default();
     let mut cache = Cache::new(SIZE, 7, false, |c| {
         c.apply(&mut index).unwrap();
-        Append::Sent
+        receipt(&c, LiveCopy::Queued)
     });
     cache.ingest(batch(0, vec![store(1, None, 11), store(2, Some(1), 22)]));
     let before = cache.load(0).watermark;
@@ -134,7 +145,7 @@ fn a_recreated_parent_cannot_restore_a_previously_evicted_link() {
 
 #[test]
 fn an_event_only_source_cannot_renew_evidence_on_its_load_timer() {
-    let mut cache = Cache::new(SIZE, 7, false, |_| Append::Sent);
+    let mut cache = Cache::new(SIZE, 7, false, |c| receipt(&c, LiveCopy::Queued));
     cache.ingest(batch(0, vec![store(1, None, 11)]));
     let first = cache.load(1);
     assert!(first.evidence.is_some());
@@ -161,10 +172,19 @@ fn a_failed_or_malformed_batch_has_no_partial_revision_or_evidence() {
     let mut index = ResidentIndex::default();
     let mut cache = Cache::new(SIZE, 4, false, |c| {
         if c.edits.len() > 1 {
-            return Append::Rejected;
+            return Err(ManagedAppendError::NeedsRecovery {
+                current: Cut {
+                    sequence: 2,
+                    stamp: Stamp {
+                        revision: c.stamp.revision - 1,
+                        ..c.stamp
+                    },
+                },
+                cause: RecoveryCause::InvalidChange,
+            });
         }
         c.apply(&mut index).unwrap();
-        Append::Sent
+        receipt(&c, LiveCopy::Queued)
     });
     cache.ingest(batch(0, vec![store(1, None, 11)]));
     let before = cache.load(0);
@@ -186,11 +206,78 @@ fn a_failed_or_malformed_batch_has_no_partial_revision_or_evidence() {
 }
 
 #[test]
+fn the_error_cut_controls_invalidation_and_a_failed_reset_retires_the_source() {
+    for refuse_reset in [false, true] {
+        let mut calls = Vec::new();
+        let mut cache = Cache::new(SIZE, 4, false, |change| {
+            calls.push((change.kind, change.stamp.generation, change.stamp.revision));
+            match calls.len() {
+                3 => Err(ManagedAppendError::StampMismatch {
+                    current: Cut {
+                        sequence: 17,
+                        stamp: Stamp {
+                            generation: 5,
+                            ..change.stamp
+                        },
+                    },
+                }),
+                4 if refuse_reset => Err(ManagedAppendError::NeedsRecovery {
+                    current: Cut {
+                        sequence: 17,
+                        stamp: Stamp {
+                            generation: 5,
+                            ..change.stamp
+                        },
+                    },
+                    cause: RecoveryCause::Unhealthy,
+                }),
+                _ => receipt(&change, LiveCopy::SkippedFull),
+            }
+        });
+        cache.ingest(batch(0, vec![store(1, None, 1)]));
+        assert!(cache.load(0).evidence.is_some());
+        cache.ingest(batch(1, vec![remove(1)]));
+        let lost = cache.load(2);
+        assert_eq!(lost.healthy, !refuse_reset);
+        assert!(lost.evidence.is_none());
+        cache.ingest(batch(2, vec![store(2, None, 2)]));
+        let next = cache.load(3);
+        assert_eq!(next.active_requests, 3);
+        assert_eq!(next.evidence.is_some(), !refuse_reset);
+        if !refuse_reset {
+            assert_eq!((lost.watermark.generation, lost.watermark.revision), (6, 0));
+            assert_eq!((next.watermark.generation, next.watermark.revision), (6, 1));
+        }
+        assert_eq!(calls[3], (ChangeKind::Invalidate, 6, 0));
+        assert_eq!(calls.len(), if refuse_reset { 4 } else { 5 });
+    }
+}
+
+#[test]
+fn a_stopped_publisher_is_dropped_without_retry_while_load_continues() {
+    let token = Arc::new(());
+    let weak = Arc::downgrade(&token);
+    let mut cache = Cache::new(SIZE, 4, false, move |change| {
+        let _guard = &token;
+        if change.kind == ChangeKind::Invalidate {
+            return receipt(&change, LiveCopy::Queued);
+        }
+        Err(ManagedAppendError::Stopped)
+    });
+    cache.ingest(batch(0, vec![store(1, None, 1)]));
+    assert!(weak.upgrade().is_none(), "publisher stayed alive");
+    let load = cache.load(3);
+    assert_eq!(load.active_requests, 3);
+    assert!(!load.healthy);
+    assert!(load.evidence.is_none());
+}
+
+#[test]
 fn a_large_observed_index_preserves_every_root_after_the_mock_physical_limit() {
     let mut index = ResidentIndex::default();
     let mut cache = Cache::new(SIZE, 1, true, |c| {
         c.apply(&mut index).unwrap();
-        Append::Sent
+        receipt(&c, LiveCopy::Queued)
     });
     for start in (1..=117_000).step_by(1_000) {
         cache.record(
@@ -237,7 +324,7 @@ fn one_long_prompt_can_fill_the_mocker_without_exceeding_native_admission() {
     let mut index = ResidentIndex::default();
     let mut cache = Cache::new(LONG_BLOCK_SIZE, 6, true, |c| {
         c.apply(&mut index).unwrap();
-        Append::Sent
+        receipt(&c, LiveCopy::Queued)
     });
     let frame = |data| tmq::Multipart::from(vec![Vec::new(), 0_u64.to_be_bytes().to_vec(), data]);
     cache.receive(frame(payload));

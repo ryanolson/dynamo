@@ -13,9 +13,8 @@ use dynamo_kv_events::event::{
 };
 use dynamo_kv_hashing::{ExternalSequenceBlockHash, LocalBlockHash};
 use dynamo_kv_indexer::host::{KvIndexerMetrics, LocalKvIndexer, WorkerKvQueryResponse as Reply};
-use gdl::{ChangeKind, Coverage, Recover, Stamp};
-use gdl_cache::{Edit, KvBlock, ResidentChange, ResidentIndex, ResidentStore, SourceKind};
-use gdl_routing::Rebuild;
+use gdl::{ChangeKind, Coverage, Recover, Snapshot, Stamp};
+use gdl_cache::{Edit, KvBlock, ResidentChange, ResidentIndex, SourceKind};
 use tokio_util::sync::CancellationToken;
 
 const PATHS: u64 = 1_170;
@@ -154,16 +153,16 @@ async fn tree_dump_is_parent_first_and_resumes_at_the_real_event_cursor() {
         Arc::new(KvIndexerMetrics::new_unregistered()),
         2,
     );
-    let mut live = Arc::new(ResidentIndex::default());
+    let mut live = ResidentIndex::default();
     let mut suffix = ResidentIndex::default();
     let mut reference = Rows::new();
     let mut recent = Rows::new();
     for n in 1..=PATHS {
         let event = store(n);
         fold(&mut reference, &event);
-        live = ResidentStore.apply(&live, &mutation(n, &event)).unwrap();
+        mutation(n, &event).apply(&mut live).unwrap();
         if n == PATHS - 2 {
-            suffix = live.as_ref().clone();
+            suffix = live.clone();
         }
         if n <= PATHS - 2 {
             fold(&mut recent, &event);
@@ -214,8 +213,7 @@ async fn tree_dump_is_parent_first_and_resumes_at_the_real_event_cursor() {
     assert_eq!(reference.len(), 117_000);
     let mut image = ResidentIndex::default();
     let mut wire = 0;
-    for record in ResidentStore.restore(live.clone()).unwrap() {
-        let row = record.unwrap();
+    for row in ResidentChange::snapshot_rows(&live) {
         let encoded = rmp_serde::to_vec(&row).unwrap();
         wire += encoded.len();
         ResidentChange::insert(&mut image, rmp_serde::from_slice(&encoded).unwrap()).unwrap();

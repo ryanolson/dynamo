@@ -27,7 +27,7 @@ use dynamo_worker_selection::{
 use gdl::Build;
 use gdl_cache::{
     CLOCK_UNCERTAINTY_MS, DEFAULT_BLOCK_SIZE as BLOCK_SIZE, EvidenceReader, MODEL, ResidentChange,
-    ResidentIndex, WorkerLoad, supported_block_size,
+    ResidentIndex, WorkerEvidence, WorkerLoad, supported_block_size,
 };
 use gdl_messages::EngineRequest;
 use gdl_routing::{
@@ -102,15 +102,10 @@ impl Selector for TwoTier {
             &head.token_ids,
             instances,
             request.declined(),
-            |id, query| {
-                self.cache.get(id).map(|view| {
-                    query.estimate(
-                        &view.load.model,
-                        view.load.block_size,
-                        view.load.active_requests,
-                        view.index(),
-                    )
-                })
+            |id, prompt| match self.cache.get(id) {
+                WorkerEvidence::NoLoad { .. } => None,
+                WorkerEvidence::LoadOnly { load, .. } => Some(prompt.score(&load, None)),
+                WorkerEvidence::Ready { load, index } => Some(prompt.score(&load, Some(&index))),
             },
         )?;
         Ok(Choice::new(selected))
@@ -126,14 +121,14 @@ fn choose<'a>(
     declined: &[InstanceId],
     mut latest: impl FnMut(InstanceId, &mut Prompt<'_>) -> Option<Estimate>,
 ) -> gdl::Result<Instance<'a>> {
-    let mut query = Prompt::new(model, tokens);
+    let mut prompt = Prompt::new(model, tokens);
     let mut eligible: Vec<_> = instances
         .iter()
         .filter(|instance| !declined.contains(&instance.id()))
         .map(|instance| {
             (
                 instance,
-                latest(instance.id(), &mut query).unwrap_or_default(),
+                latest(instance.id(), &mut prompt).unwrap_or_default(),
             )
         })
         .collect();
@@ -145,7 +140,7 @@ fn choose<'a>(
     eligible.sort_unstable_by_key(|(instance, _)| instance.id());
     eligible.rotate_left(turn % candidates);
 
-    let block_size = query.size.unwrap_or(BLOCK_SIZE);
+    let block_size = prompt.size.unwrap_or(BLOCK_SIZE);
     let rows = Rows(
         eligible
             .iter()
@@ -154,7 +149,7 @@ fn choose<'a>(
                 Candidate {
                     // Row IDs stay local to this pick and keep all 128-bit instance IDs distinct.
                     worker: WorkerWithDpRank::from_worker_id(index as u64),
-                    full_blocks_matched: if query.eligible { estimate.matched } else { 0 },
+                    full_blocks_matched: if prompt.eligible { estimate.matched } else { 0 },
                     block_size,
                     active: estimate.active,
                 }
@@ -204,6 +199,10 @@ impl<'a> Prompt<'a> {
             size: None,
             hashes: vec![],
         }
+    }
+
+    fn score(&mut self, load: &WorkerLoad, index: Option<&ResidentIndex>) -> Estimate {
+        self.estimate(&load.model, load.block_size, load.active_requests, index)
     }
 
     fn estimate(

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use gdl::__private::{AnyResource, Shared};
+use gdl::__private::Shared;
 use gdl::Message;
-use gdl_cache::{CLOCK_UNCERTAINTY_MS, KvBlock, ResidentRow, ResidentStore};
+use gdl_cache::{CLOCK_UNCERTAINTY_MS, KvBlock, ResidentRow, WorkerEvidence};
 use gdl_model::SubjectKind;
 use gdl_routing::{
     __runtime::{EventPorts, SubjectType},
@@ -27,11 +27,10 @@ pub(crate) fn plane_using(
         Default::default(),
         Some("fleet.class.pool.ab.cd".into()),
     );
-    let mut resident =
-        SubjectType::rebuild::<ResidentChange, ResidentRow>("resident", "ResidentStore");
+    let mut resident = SubjectType::snapshot::<ResidentChange, ResidentRow>("resident");
     if id != InstanceId::from_u128(99) {
         plane.roster().join(InstanceId::from_u128(99));
-        resident.provide::<ResidentChange, ResidentStore>();
+        resident.provide_index::<ResidentChange>();
     }
     for (ty, encoding) in [
         (
@@ -55,9 +54,7 @@ pub(crate) fn plane_using(
 
 pub(super) async fn writers(plane: &StateSubjects) -> EventPorts {
     let ports = plane.ports("sidecar", SUBJECTS, &[]).await.unwrap();
-    let mut shared = Shared::new("sidecar");
-    shared.give("ResidentStore", AnyResource::new(Arc::new(ResidentStore)));
-    ports.attach(&shared).unwrap();
+    ports.attach(&Shared::new("sidecar")).unwrap();
     ports
 }
 
@@ -129,18 +126,18 @@ pub(super) struct Reports {
 impl Reports {
     pub async fn next(&mut self) -> Option<Sample> {
         loop {
-            if let Some(view) = self.reader.get(InstanceId::from_u128(1))
-                && let (Some(proof), Some(index)) = (view.proof(), view.index())
-                && proof.id > self.previous
+            if let WorkerEvidence::Ready { load, index } = self.reader.get(InstanceId::from_u128(1))
+                && index.proof().id > self.previous
             {
+                let proof = index.proof();
                 self.previous = proof.id;
                 return Some(Sample {
                     observation: proof.id,
-                    complete: view.load.watermark.coverage == gdl::Coverage::Complete,
+                    complete: load.watermark.coverage == gdl::Coverage::Complete,
                     blocks: index.rows().map(|row| row.block).collect(),
-                    model: view.load.model.clone(),
-                    block_size: view.load.block_size,
-                    active_requests: view.load.active_requests,
+                    model: load.model.clone(),
+                    block_size: load.block_size,
+                    active_requests: load.active_requests,
                 });
             }
             if !self.reader.changed().await {
@@ -184,7 +181,10 @@ async fn a_new_copy_needs_its_own_observation_and_live_paths_before_the_deadline
         kind: ChangeKind::Clear,
         edits: vec![Edit::Store(root)],
     };
-    assert_eq!(log.try_append(change), gdl_routing::Append::Sent);
+    assert_eq!(
+        log.try_append(change).unwrap().live,
+        gdl_routing::LiveCopy::Queued
+    );
     let sample = |n| Observation {
         id: n,
         captured_ms: unix_ms(),
@@ -192,7 +192,7 @@ async fn a_new_copy_needs_its_own_observation_and_live_paths_before_the_deadline
         cursor: Some(0),
     };
     let send = |proof: Observation| {
-        load.set(WorkerLoad {
+        load.publish_latest(WorkerLoad {
             model: MODEL.into(),
             block_size: 16,
             active_requests: 0,

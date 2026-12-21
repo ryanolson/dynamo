@@ -13,7 +13,7 @@ mod transfer;
 
 use std::num::NonZeroUsize;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicU32, Ordering::Relaxed},
 };
 use std::time::Duration;
@@ -48,8 +48,7 @@ pub struct SidecarConfig {
 #[derive(gdl::Node)]
 pub struct Sidecar {
     endpoint: Option<String>,
-    worker_load: Arc<EventPublisher<WorkerLoad>>,
-    resident: RebuildPublisher<ResidentChange>,
+    output: Mutex<Option<cache::Output>>,
     progress: Option<Arc<WriterProgress>>,
     active: Arc<AtomicU32>,
     running: OnceCell<Running>,
@@ -86,12 +85,16 @@ impl Build for Sidecar {
     type Metrics = ();
 
     async fn build(config: SidecarConfig, (): ()) -> gdl::Result<Self> {
+        let active = Arc::<AtomicU32>::default();
         Ok(Self {
             endpoint: config.grpc_endpoint,
-            worker_load: Arc::new(config.worker_load),
-            resident: config.resident,
+            output: Mutex::new(Some(cache::Output {
+                load: config.worker_load,
+                resident: config.resident,
+                active: active.clone(),
+            })),
             progress: None,
-            active: Arc::default(),
+            active,
             running: OnceCell::new(),
             #[cfg(test)]
             kv_endpoint: None,
@@ -196,6 +199,15 @@ impl Sidecar {
             _shutdown: guard,
         };
         running.check_serving()?;
+        let control = cache::attach(mirror, block_size)?;
+        // Readiness can retry until this point. Give the observer the only
+        // publisher so it can retire the log while load sampling continues.
+        let output = self
+            .output
+            .lock()
+            .map_err(|_| gdl::Error::node("sidecar output lock poisoned"))?
+            .take()
+            .ok_or_else(|| gdl::Error::node("KV observer already started"))?;
         tracing::info!(model = MODEL, block_size, %endpoint, %topic,
             "Dynamite sidecar subscribed to native rank 0 KV events");
         tokio::spawn(cache::observe(
@@ -203,12 +215,8 @@ impl Sidecar {
             block_size,
             engine,
             shutdown,
-            cache::Output {
-                load: self.worker_load.clone(),
-                resident: self.resident.clone(),
-                active: self.active.clone(),
-            },
-            cache::attach(mirror, block_size)?,
+            output,
+            control,
         ));
         Ok(running)
     }

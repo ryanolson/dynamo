@@ -21,7 +21,7 @@ struct Sample {
 }
 
 impl Sample {
-    fn estimate(&self, query: &mut Prompt<'_>) -> Estimate {
+    fn estimate(&self, prompt: &mut Prompt<'_>) -> Estimate {
         let mut index = ResidentIndex::default();
         let stamp = Stamp {
             scope: SourceKind::Device.scope(BLOCK_SIZE),
@@ -50,7 +50,7 @@ impl Sample {
             .apply(&mut index)
             .unwrap();
         }
-        query.estimate(
+        prompt.estimate(
             &self.model,
             self.block_size,
             self.active_requests,
@@ -112,12 +112,12 @@ fn pick(
         &tokens(),
         Instances::new("engine", &instances),
         declined,
-        |id, query| {
+        |id, prompt| {
             if id == first_id() {
-                first.as_ref().map(|s| s.estimate(query))
+                first.as_ref().map(|s| s.estimate(prompt))
             } else {
                 assert_eq!(id, second_id());
-                second.as_ref().map(|s| s.estimate(query))
+                second.as_ref().map(|s| s.estimate(prompt))
             }
         },
     )?;
@@ -234,7 +234,7 @@ fn cache_credit_requires_a_dynamite_request() {
         &tokens(),
         Instances::new("engine", &instances),
         &[],
-        |id, query| Some(snapshots[usize::from(id == second_id())].estimate(query)),
+        |id, prompt| Some(snapshots[usize::from(id == second_id())].estimate(prompt)),
     )
     .unwrap();
     assert_eq!(winner.id(), second_id());

@@ -108,8 +108,8 @@ repository = "https://github.com/ai-dynamo/dynamo.git"
 keywords = ["llm", "genai", "inference", "nvidia", "distributed"]
 
 [workspace.dependencies]
-gdl = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "8b2689becf3759da1efd0d495a3d4d26174d02d4" }
-gdl-routing = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "8b2689becf3759da1efd0d495a3d4d26174d02d4" }
+gdl = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "1396dba1995fb41a1652f0c34545008c48c2026b" }
+gdl-routing = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "1396dba1995fb41a1652f0c34545008c48c2026b" }
 dynamo-router-policies = { path = "lib/router/plugins/builtin", version = "1.9.0" }
 dynamo-generate-format = { path = "lib/frontend/generate-format", version = "1.9.0" }
 dynamo-generate-format-catalog = { path = "lib/frontend/generate-format-catalog", version = "1.9.0" }

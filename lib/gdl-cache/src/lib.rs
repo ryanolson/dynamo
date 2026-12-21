@@ -4,19 +4,19 @@
 //! Routing evidence for a single rank-zero Dynamite worker.
 //!
 //! Publish load on a state subject and each complete native batch on a
-//! managed log. The graph binds the log to [`ResidentStore`]. A selector
+//! managed log. [`ResidentChange`] supplies the fold and snapshot rows. A selector
 //! receives [`WorkerLoad`] and a recovered log, then uses [`EvidenceReader`]
 //! to join them. These ports must use the same wire contract on every segment.
 //!
 //! ```text
-//! resource ResidentStore;
-//! subject worker_load: WorkerLoad on events {
-//!     node Sidecar.worker_load;
-//!     selector two_tier.worker_load;
+//! state subject worker_load: WorkerLoad on events {
+//!     publish node Sidecar.worker_load;
+//!     subscribe selector two_tier.worker_load;
 //! }
-//! log subject resident: ResidentChange on events rebuild ResidentStore: ResidentRow {
-//!     publisher Sidecar.resident;
-//!     selector two_tier.resident;
+//! log subject resident: ResidentChange on events {
+//!     snapshot row ResidentRow;
+//!     publish node Sidecar.resident;
+//!     subscribe selector two_tier.resident;
 //! }
 //! ```
 //!
@@ -29,12 +29,12 @@
 mod index;
 mod map;
 mod reader;
-mod store;
 pub use index::ResidentIndex;
-pub use reader::{CLOCK_UNCERTAINTY_MS, EvidenceReader, WorkerView};
-pub use store::{ResidentSettings, ResidentStore};
+pub use reader::{
+    CLOCK_UNCERTAINTY_MS, EvidenceReader, LoadOnlyReason, VerifiedIndex, WorkerEvidence,
+};
 
-use gdl::{ChangeKind, Coverage, Error, Recover, Result, Stamp};
+use gdl::{ChangeKind, Coverage, Error, Recover, Result, Snapshot, Stamp};
 
 use serde::{Deserialize, Serialize};
 
@@ -225,7 +225,17 @@ impl Recover for ResidentChange {
         }
         Ok(())
     }
-    fn retained(index: &ResidentIndex) -> usize {
-        index.retained()
+    fn retained_bytes(index: &ResidentIndex) -> usize {
+        index.retained_bytes()
+    }
+}
+
+impl Snapshot for ResidentChange {
+    fn row_count(index: &ResidentIndex) -> usize {
+        index.len()
+    }
+
+    fn snapshot_rows(index: &ResidentIndex) -> impl Iterator<Item = ResidentRow> + Send + 'static {
+        index.rows()
     }
 }

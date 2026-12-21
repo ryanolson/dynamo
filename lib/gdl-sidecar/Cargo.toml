@@ -38,8 +38,8 @@ zmq.workspace = true
 bytes.workspace = true
 gdl-selector = { path = "../gdl-selector" }
 rmp-serde.workspace = true
-gdl-events = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "8b2689becf3759da1efd0d495a3d4d26174d02d4" }
-gdl-model = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "8b2689becf3759da1efd0d495a3d4d26174d02d4" }
+gdl-events = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "1396dba1995fb41a1652f0c34545008c48c2026b" }
+gdl-model = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "1396dba1995fb41a1652f0c34545008c48c2026b" }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 tracing-subscriber.workspace = true

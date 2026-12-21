@@ -8,6 +8,7 @@
 use super::subjects::{plane, readers, writers};
 use super::*;
 use gdl::Message;
+use gdl_cache::WorkerEvidence;
 use gdl_cache::{CLOCK_UNCERTAINTY_MS, KvBlock};
 use gdl_routing::{
     __runtime::{Erased, LeaveParts, TriggerParts, Typed},
@@ -85,10 +86,8 @@ impl Unary for Relay {
                 |index| expected.iter().all(|b| index.contains_path_to(*b)),
             )
             .await?;
-        assert_eq!(
-            latest.get(*id).unwrap().load.watermark.coverage,
-            gdl::Coverage::Complete
-        );
+        assert!(matches!(latest.get(*id), WorkerEvidence::Ready { load, .. }
+            if load.watermark.coverage == gdl::Coverage::Complete));
         let phase = cx
             .meta()
             .get("dynamite-phase")
@@ -337,10 +336,9 @@ async fn two_successive_replacements_keep_both_streams_warm() {
         assert_eq!(front.pair(workers.each_ref()).await, [0, 0]);
         let mut latest = front.latest.clone();
         for worker in &workers {
-            while !latest.get(worker.id).is_some_and(|view| {
-                view.load.watermark.coverage == gdl::Coverage::Complete
-                    && view.index().is_some_and(|index| index.len() >= 14)
-            }) {
+            while !matches!(latest.get(worker.id), WorkerEvidence::Ready { load, index }
+                if load.watermark.coverage == gdl::Coverage::Complete && index.len() >= 14)
+            {
                 assert!(latest.changed().await);
             }
         }
@@ -399,7 +397,7 @@ async fn long_histories_survive_prepare_and_a_32k_leave_delta() {
         let start = Instant::now();
         a.prepare(&c).await;
         assert!(start.elapsed() >= Duration::from_millis(2400));
-        assert_eq!(front.latest.get(c.id).unwrap().load.block_size, 1024);
+        assert!(matches!(front.latest.get(c.id), WorkerEvidence::Ready { load, .. } if load.block_size == 1024));
 
         // A whole new sequence arrived after pre-copy. The relay waits for
         // all 416 native stores to reach the front before C serves any chat.
@@ -408,7 +406,7 @@ async fn long_histories_survive_prepare_and_a_32k_leave_delta() {
         a.retire().await;
         front.plane.roster().leave(a.id);
         drop(a);
-        assert_eq!(front.latest.get(c.id).unwrap().index().unwrap().len(), 416);
+        assert!(matches!(front.latest.get(c.id), WorkerEvidence::Ready { index, .. } if index.len() == 416));
         for id in 0..24 {
             let warm = tokio::join!(
                 front.route([&c, &b], Some(0), history(1000 + id)),

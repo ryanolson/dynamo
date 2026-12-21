@@ -3,9 +3,8 @@
 
 //! One test process and one thread so the allocator sees both transient
 //! writes and retained roots, without other tests contributing allocations.
-use gdl::{ChangeKind, Coverage, Recover, Stamp};
-use gdl_cache::{Edit, KvBlock, ResidentChange, ResidentIndex, ResidentStore, SourceKind};
-use gdl_routing::Rebuild;
+use gdl::{ChangeKind, Coverage, Recover, Snapshot, Stamp};
+use gdl_cache::{Edit, KvBlock, ResidentChange, ResidentIndex, SourceKind};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::{
@@ -69,34 +68,42 @@ fn store(number: u64, rows: std::ops::Range<u64>) -> ResidentChange {
 fn live_and_range_edits_copy_only_the_paths_to_changed_rows() {
     let baseline = LIVE.load(Relaxed);
     PEAK.store(baseline, Relaxed);
-    let mut tree = Arc::<ResidentIndex>::default();
+    let mut tree = ResidentIndex::default();
     let started = Instant::now();
     for n in 0..1170 {
-        tree = ResidentStore
-            .apply(&tree, &store(n + 1, n * 100..n * 100 + 100))
+        store(n + 1, n * 100..n * 100 + 100)
+            .apply(&mut tree)
             .unwrap();
     }
     let build = started.elapsed();
     let held = LIVE.load(Relaxed) - baseline;
     assert_eq!(tree.len(), 117_000);
-    assert!(ResidentChange::retained(&tree) >= held);
-    assert!(ResidentChange::retained(&tree) <= 64 << 20);
+    assert!(ResidentChange::retained_bytes(&tree) >= held);
+    assert!(ResidentChange::retained_bytes(&tree) <= 64 << 20);
 
-    let pinned = ResidentStore.freeze(&tree).unwrap();
-    let mut cursor = ResidentStore.restore(tree.clone()).unwrap();
+    let before = TOTAL.load(Relaxed);
+    let pinned = tree.clone();
+    assert_eq!(ResidentChange::row_count(&pinned), 117_000);
+    assert_eq!(
+        TOTAL.load(Relaxed),
+        before,
+        "capturing an index must share its roots"
+    );
+    let mut cursor = ResidentChange::snapshot_rows(&pinned);
     let one = store(1171, 117_000..117_001);
     let before = TOTAL.load(Relaxed);
-    let live = ResidentStore.apply(&tree, &one).unwrap();
+    let mut live = tree.clone();
+    one.apply(&mut live).unwrap();
     let publication = TOTAL.load(Relaxed) - before;
     let before = TOTAL.load(Relaxed);
-    let mut range = tree.as_ref().clone();
+    let mut range = tree.clone();
     one.apply(&mut range).unwrap();
     let range = Arc::new(range);
     let repair = TOTAL.load(Relaxed) - before;
     for bytes in [publication, repair] {
         assert!(bytes > 0 && bytes < 16 * 1024, "copied {bytes} bytes");
     }
-    for view in [&range, &live] {
+    for view in [range.as_ref(), &live] {
         assert_eq!(view.len(), 117_001);
         assert_eq!(view.matched([(1 << 63) + 117_000]), 1);
     }
@@ -105,8 +112,7 @@ fn live_and_range_edits_copy_only_the_paths_to_changed_rows() {
     let restore = Instant::now();
     let mut recovered = ResidentIndex::default();
     let mut bytes = 0;
-    for record in &mut cursor {
-        let row = record.unwrap();
+    for row in &mut cursor {
         bytes += rmp_serde::to_vec(&row).unwrap().len();
         ResidentChange::insert(&mut recovered, row).unwrap();
     }

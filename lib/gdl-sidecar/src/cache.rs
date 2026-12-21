@@ -20,7 +20,7 @@ use dynamo_vllm::VllmEngine;
 use futures::StreamExt;
 use gdl::{ChangeKind, Coverage, Stamp};
 use gdl_cache::{Edit, KvBlock, Observation, ResidentChange, SourceKind, WorkerLoad, unix_ms};
-use gdl_routing::{Append, EventPublisher, RebuildPublisher};
+use gdl_routing::{Committed, Cut, EventPublisher, ManagedAppendError, RebuildPublisher};
 use tokio::time::{Instant, MissedTickBehavior, interval};
 use tokio_util::sync::CancellationToken;
 
@@ -39,7 +39,7 @@ const CURSORS: usize = 2048;
 /// The sole native cursor owner. The materialized state lives behind the
 /// log handle. No broker wait or image construction runs in this loop.
 struct Cache<F> {
-    publish: F,
+    publish: Option<F>,
     block_size: u32,
     stamp: Stamp,
     sequence: Option<u64>,
@@ -49,14 +49,13 @@ struct Cache<F> {
     // covered batch. Resolve it at that exact cut, including no-op batches.
     cuts: VecDeque<(Option<u64>, Stamp)>,
     sample: u64,
-    stopped: bool,
     counts: Counts,
 }
 
-impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
+impl<F: FnMut(ResidentChange) -> Result<Committed<Cut>, ManagedAppendError>> Cache<F> {
     fn new(block_size: u32, attachment: u64, controlled: bool, publish: F) -> Self {
         let mut cache = Self {
-            publish,
+            publish: Some(publish),
             block_size,
             controlled,
             stamp: Stamp {
@@ -68,7 +67,6 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
             evidence: None,
             cuts: VecDeque::new(),
             sample: 0,
-            stopped: false,
             counts: Counts::default(),
         };
         // Even a new empty worker must identify its source. A broker
@@ -87,7 +85,7 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
 
     fn load(&mut self, active_requests: u32) -> WorkerLoad {
         self.sample = self.sample.checked_add(1).unwrap_or_else(|| {
-            self.stopped = true;
+            self.retire();
             u64::MAX
         });
         WorkerLoad {
@@ -96,33 +94,43 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
             active_requests,
             observation: self.sample,
             sampled_ms: unix_ms(),
-            healthy: !self.stopped,
+            healthy: self.publish.is_some(),
             watermark: self.stamp,
-            evidence: if self.stopped { None } else { self.evidence },
+            evidence: self.evidence,
         }
     }
 
-    fn commit(&mut self, stamp: Stamp, kind: ChangeKind, edits: Vec<Edit>) -> bool {
-        if self.stopped {
-            return false;
-        }
-        match (self.publish)(ResidentChange { stamp, kind, edits }) {
-            Append::Sent | Append::Dropped => {
-                self.stamp = stamp;
-                true
-            }
-            failure => {
-                tracing::warn!(?failure, ?kind, "Dynamite KV mutation refused");
-                false
-            }
-        }
+    fn commit(
+        &mut self,
+        stamp: Stamp,
+        kind: ChangeKind,
+        edits: Vec<Edit>,
+    ) -> Result<(), ManagedAppendError> {
+        let publish = self.publish.as_mut().ok_or(ManagedAppendError::Stopped)?;
+        // The live copy can be skipped. Both successes already changed the index.
+        let committed = publish(ResidentChange { stamp, kind, edits })?;
+        self.stamp = committed.position.stamp;
+        Ok(())
+    }
+
+    fn retire(&mut self) {
+        self.publish = None;
+        self.evidence = None;
+        self.cuts.clear();
     }
 
     fn invalidate(&mut self) {
+        self.invalidate_after(self.stamp.generation);
+    }
+
+    fn invalidate_after(&mut self, observed: u64) {
+        if self.publish.is_none() {
+            return;
+        }
         self.evidence = None;
         self.cuts.clear();
-        let Some(generation) = self.stamp.generation.checked_add(1) else {
-            self.stopped = true;
+        let Some(generation) = self.stamp.generation.max(observed).checked_add(1) else {
+            self.retire();
             return;
         };
         let stamp = Stamp {
@@ -131,8 +139,9 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
             coverage: Coverage::Observed,
             ..self.stamp
         };
-        if !self.commit(stamp, ChangeKind::Invalidate, vec![]) {
-            self.stopped = true;
+        if let Err(error) = self.commit(stamp, ChangeKind::Invalidate, vec![]) {
+            tracing::warn!(%error, "Dynamite KV invalidation refused, retiring publisher");
+            self.retire();
         }
     }
 
@@ -148,15 +157,26 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
         if kind == ChangeKind::Clear {
             next.coverage = Coverage::Complete;
         }
-        if !self.commit(next, kind, edits) {
-            self.invalidate();
-            return false;
+        match self.commit(next, kind, edits) {
+            Ok(()) => true,
+            Err(error) => {
+                tracing::warn!(%error, ?kind, "Dynamite KV mutation refused");
+                match error {
+                    // The event stream cannot prove which edits the other
+                    // cut covers. Never renumber or resubmit this batch.
+                    ManagedAppendError::StampMismatch { current }
+                    | ManagedAppendError::NeedsRecovery { current, .. } => {
+                        self.invalidate_after(current.stamp.generation);
+                    }
+                    ManagedAppendError::Stopped => self.retire(),
+                }
+                false
+            }
         }
-        true
     }
 
     fn save(&mut self) {
-        if self.controlled && !self.stopped {
+        if self.controlled && self.publish.is_some() {
             if self.cuts.len() == CURSORS {
                 self.cuts.pop_front();
             }
@@ -165,7 +185,7 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
     }
 
     fn observe(&mut self, proof: &WriterObservation) -> gdl::Result<Option<Observation>> {
-        if self.stopped
+        if self.publish.is_none()
             || !self.controlled
             || proof.id == 0
             || self.evidence.is_some_and(|e| e.id >= proof.id)
@@ -208,7 +228,7 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
     }
 
     fn ingest(&mut self, decoded: DecodedZmqKvBatch) {
-        if self.stopped || !matches!(decoded.batch.data_parallel_rank, None | Some(0)) {
+        if self.publish.is_none() || !matches!(decoded.batch.data_parallel_rank, None | Some(0)) {
             return;
         }
         let sequence = decoded.source_cursor;
@@ -242,7 +262,7 @@ impl<F: FnMut(ResidentChange) -> Append> Cache<F> {
         self.counts.stores += change.stores;
         self.counts.removals += change.removals;
         self.save();
-        if !self.controlled && !self.stopped {
+        if !self.controlled && self.publish.is_some() {
             // Event-only engines can attest a new batch, never an idle tick.
             let time = decoded.batch.ts;
             self.evidence = sequence
@@ -402,7 +422,7 @@ pub(super) async fn subscribe(
 }
 
 pub(super) struct Output {
-    pub load: Arc<EventPublisher<WorkerLoad>>,
+    pub load: EventPublisher<WorkerLoad>,
     pub resident: RebuildPublisher<ResidentChange>,
     pub active: Arc<AtomicU32>,
 }
@@ -436,7 +456,7 @@ pub(super) async fn observe(
     let attachment = writer
         .as_ref()
         .map_or_else(|| rand::random::<u64>().max(1), |m| m.attachment);
-    let mut cache = Cache::new(block_size, attachment, writer.is_some(), |c| {
+    let mut cache = Cache::new(block_size, attachment, writer.is_some(), move |c| {
         output.resident.try_append(c)
     });
     // Keep the in-flight writer barrier across socket and timer wakes.
@@ -494,7 +514,7 @@ pub(super) async fn observe(
                 sample=(before.stores==0 && cache.counts.stores>0) || generation!=cache.stamp.generation;
             }
         }
-        if cache.stopped || writer.as_ref().is_some_and(|m| !m.healthy()) {
+        if cache.publish.is_none() || writer.as_ref().is_some_and(|m| !m.healthy()) {
             tracing::warn!("Dynamite KV source lost continuity");
             break;
         }
@@ -522,7 +542,7 @@ pub(super) async fn observe(
         }
         if sample {
             let active_requests = output.active.load(Relaxed);
-            output.load.set(cache.load(active_requests));
+            output.load.publish_latest(cache.load(active_requests));
             if cache.counts != logged
                 && (logged.batches == 0
                     || logged.removals == 0 && cache.counts.removals > 0
@@ -539,9 +559,11 @@ pub(super) async fn observe(
     // Keep sampling request load with no cache evidence.
     drop((socket, monitor, waiting));
     cache.invalidate();
-    cache.stopped = true;
+    cache.retire();
     loop {
-        output.load.set(cache.load(output.active.load(Relaxed)));
+        output
+            .load
+            .publish_latest(cache.load(output.active.load(Relaxed)));
         tokio::select! {
             _=shutdown.cancelled()=>return,
             _=tick.tick()=>{}

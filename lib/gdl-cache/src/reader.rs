@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::{MODEL, Observation, ResidentChange, ResidentIndex, SourceKind, WorkerLoad, unix_ms};
-use gdl::{Coverage, Cx, Error, Result, Stamp};
-use gdl_routing::{EventValue, InstanceId, LatestEvents, Recovered, RecoveredLog};
+use gdl::{Coverage, Cut, Cx, Error, Stamp};
+use gdl_routing::{EventValue, InstanceId, LatestEvents, Recovered, RecoveredLog, Unavailable};
 use tokio::time::Instant;
 
 #[cfg(test)]
@@ -47,17 +47,19 @@ impl EvidenceReader {
         }
     }
 
-    /// A missing report is unknown load. A fresh report can still guide
-    /// routing while its cache is unavailable.
-    pub fn get(&self, id: InstanceId) -> Option<WorkerView> {
-        self.read(id, self.loads.of(id)?)
+    /// Read both inputs once for this worker. Release the result after the decision.
+    pub fn get(&self, id: InstanceId) -> WorkerEvidence {
+        self.read(id, self.loads.of(id))
     }
 
     /// Visit workers with fresh load, including those still repairing a gap.
-    pub fn each(&self) -> impl Iterator<Item = (InstanceId, WorkerView)> + '_ {
+    pub fn each(&self) -> impl Iterator<Item = (InstanceId, WorkerEvidence)> + '_ {
         self.loads
             .each()
-            .filter_map(|(id, event)| Some((id, self.read(id, event)?)))
+            .filter_map(|(id, event)| match self.read(id, Some(event)) {
+                WorkerEvidence::NoLoad { .. } => None,
+                view => Some((id, view)),
+            })
     }
 
     /// Wait for either subject to change. False ends the wait on a closed input.
@@ -78,15 +80,15 @@ impl EvidenceReader {
         target: InstanceId,
         receipt: Observation,
         contains: impl Fn(&ResidentIndex) -> bool,
-    ) -> Result<()> {
+    ) -> gdl::Result<()> {
         loop {
             cx.check()?;
             if Instant::now() >= deadline {
                 break;
             }
-            if let Some(view) = self.get(target)
-                && view.proof().is_some_and(|p| p.includes(receipt))
-                && view.index().is_some_and(&contains)
+            if let WorkerEvidence::Ready { index, .. } = self.get(target)
+                && index.proof().includes(receipt)
+                && contains(&index)
                 && Instant::now() < deadline
             {
                 return cx.check();
@@ -103,7 +105,31 @@ impl EvidenceReader {
         ))
     }
 
-    fn read(&self, id: InstanceId, event: EventValue<WorkerLoad>) -> Option<WorkerView> {
+    fn read(&self, id: InstanceId, event: Option<EventValue<WorkerLoad>>) -> WorkerEvidence {
+        let sample = event.and_then(|event| {
+            let proof = self.observe(id, &event)?;
+            Some((event.value, proof))
+        });
+        let log = self.resident.get(id);
+        let Some((load, proof)) = sample else {
+            return WorkerEvidence::NoLoad {
+                log: log.map(|index| index.cut()),
+            };
+        };
+        let index = log
+            .map_err(LoadOnlyReason::LogUnavailable)
+            .and_then(|root| {
+                let proof = proof?;
+                check_index(root.cut().stamp, load.watermark)?;
+                Ok(VerifiedIndex { root, proof })
+            });
+        match index {
+            Ok(index) => WorkerEvidence::Ready { load, index },
+            Err(reason) => WorkerEvidence::LoadOnly { load, reason },
+        }
+    }
+
+    fn observe(&self, id: InstanceId, event: &EventValue<WorkerLoad>) -> Option<Proof> {
         let n = id.as_u128();
         let shard = ((n ^ (n >> 64)) as usize) % SHARDS;
         let mut clocks = self.clocks[shard].lock().ok()?;
@@ -115,58 +141,108 @@ impl EvidenceReader {
                 return None;
             }
         }
-        let load = event.value;
-        let fresh = clocks.entry(id).or_default().read(
-            &load,
+        clocks.entry(id).or_default().read(
+            &event.value,
             unix_ms(),
             Instant::now(),
             event.age,
             self.uncertainty_ms,
-        )?;
-        drop(clocks);
-        let resident = if fresh {
-            self.resident
-                .get(id)
-                .filter(|view| covers(view.cut().stamp, &load))
-        } else {
-            None
-        };
-        Some(WorkerView { load, resident })
+        )
     }
 }
 
-/// Use for one decision, then release the pinned view.
-pub struct WorkerView {
-    pub load: Arc<WorkerLoad>,
-    resident: Option<Arc<Recovered<ResidentChange>>>,
+/// Evidence for one routing decision. A verified empty index is ready.
+pub enum WorkerEvidence {
+    /// Use the default estimate. The independent log status is diagnostic only.
+    NoLoad { log: Result<Cut, Unavailable> },
+    /// Score request load without granting a cache hit.
+    LoadOnly {
+        load: Arc<WorkerLoad>,
+        reason: LoadOnlyReason,
+    },
+    /// Score this load and the paths proven for the same source.
+    Ready {
+        load: Arc<WorkerLoad>,
+        index: VerifiedIndex,
+    },
 }
 
-impl WorkerView {
-    /// Borrow a verified index for this decision, if its source evidence is fresh.
-    pub fn index(&self) -> Option<&ResidentIndex> {
-        Some(self.resident.as_ref()?.index())
-    }
+/// The immutable index and the exact proof used to accept it.
+pub struct VerifiedIndex {
+    root: Arc<Recovered<ResidentChange>>,
+    proof: Observation,
+}
 
-    /// The observation and index in this decision have passed the same checks.
-    pub fn proof(&self) -> Option<Observation> {
-        self.resident.as_ref()?;
-        self.load.evidence
+impl VerifiedIndex {
+    /// Includes the writer cursor required for copy confirmation.
+    pub fn proof(&self) -> Observation {
+        self.proof
     }
 }
 
-fn covers(cut: Stamp, load: &WorkerLoad) -> bool {
-    let minimum = load.watermark;
-    load.healthy
-        && minimum.coverage != Coverage::Unknown
-        && cut.same_source(minimum)
-        && cut.coverage != Coverage::Unknown
-        && cut.revision >= minimum.revision
-        && (minimum.coverage != Coverage::Complete || cut.coverage == Coverage::Complete)
-        && load.evidence.is_some_and(|proof| {
-            proof.stamp.same_source(minimum)
-                && proof.stamp.coverage != Coverage::Unknown
-                && proof.stamp.revision <= minimum.revision
-        })
+impl std::ops::Deref for VerifiedIndex {
+    type Target = ResidentIndex;
+    fn deref(&self) -> &ResidentIndex {
+        self.root.index()
+    }
+}
+
+/// Why fresh request load cannot yet carry cache credit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LoadOnlyReason {
+    /// GDL is waiting for a base, repairing a gap or withholding this worker.
+    LogUnavailable(Unavailable),
+    /// The worker has retired its cache source.
+    SourceUnhealthy,
+    /// The latest sample has no writer observation.
+    MissingProof,
+    /// The observation exceeded its evidence window.
+    StaleProof,
+    /// The proof is inconsistent, regressed or was previously withdrawn.
+    InvalidProof,
+    /// Scope, attachment or generation disagrees across the inputs.
+    IdentityMismatch,
+    /// The reported baseline exceeds the available coverage.
+    InsufficientCoverage,
+    /// A newer load overtook the log. Normal live delivery can catch up.
+    WatermarkAhead,
+}
+
+type Proof = Result<Observation, LoadOnlyReason>;
+
+fn check_index(cut: Stamp, minimum: Stamp) -> Result<(), LoadOnlyReason> {
+    use LoadOnlyReason::*;
+    if !cut.same_source(minimum) {
+        return Err(IdentityMismatch);
+    }
+    if cut.revision < minimum.revision {
+        return Err(WatermarkAhead);
+    }
+    if cut.coverage == Coverage::Unknown
+        || minimum.coverage == Coverage::Unknown
+        || minimum.coverage == Coverage::Complete && cut.coverage != Coverage::Complete
+    {
+        return Err(InsufficientCoverage);
+    }
+    Ok(())
+}
+
+fn source_proof(load: &WorkerLoad) -> Proof {
+    use LoadOnlyReason::*;
+    if !load.healthy {
+        return Err(SourceUnhealthy);
+    }
+    let proof = load.evidence.ok_or(MissingProof)?;
+    if !proof.stamp.same_source(load.watermark) {
+        return Err(IdentityMismatch);
+    }
+    if proof.id == 0
+        || proof.stamp.revision > load.watermark.revision
+        || proof.stamp.coverage == Coverage::Unknown
+    {
+        return Err(InvalidProof);
+    }
+    Ok(proof)
 }
 
 #[derive(Default)]
@@ -189,7 +265,7 @@ struct Sample {
 }
 
 impl Clock {
-    /// None means unknown load. Some(false) permits a load-only decision.
+    /// A missing sample rules out load scoring. A failed proof rules out cache credit.
     fn read(
         &mut self,
         load: &WorkerLoad,
@@ -197,12 +273,18 @@ impl Clock {
         now: Instant,
         arrival: Duration,
         uncertainty: u64,
-    ) -> Option<bool> {
+    ) -> Option<Proof> {
         let stamp = load.watermark;
+        // The first invalidation can fail before there is a committed cut.
+        // The worker can still count active requests without a cache source.
+        let load_only_start = !load.healthy
+            && load.evidence.is_none()
+            && stamp.revision == 0
+            && stamp.coverage == Coverage::Unknown;
         if load.model != MODEL
             || load.observation == 0
             || stamp.attachment == 0
-            || stamp.generation == 0
+            || stamp.generation == 0 && !load_only_start
             || SourceKind::from_scope(stamp.scope)?.scope(load.block_size) != stamp.scope
         {
             return None;
@@ -243,15 +325,12 @@ impl Clock {
         }
         self.load = Some((current, expires));
         let timely = (now < expires).then_some(());
-        let Some(evidence) = load.evidence.filter(|p| {
-            load.healthy
-                && p.id > 0
-                && p.stamp.same_source(stamp)
-                && p.stamp.revision <= stamp.revision
-                && p.stamp.coverage != Coverage::Unknown
-        }) else {
-            self.withdrawn = true;
-            return timely.map(|()| false);
+        let evidence = match source_proof(load) {
+            Ok(evidence) => evidence,
+            Err(reason) => {
+                self.withdrawn = true;
+                return timely.map(|()| Err(reason));
+            }
         };
         let mut proof_until = deadline(evidence.captured_ms);
         if let Some((prev, until)) = self.proof
@@ -264,7 +343,7 @@ impl Clock {
                         || evidence.cursor < prev.cursor)
             {
                 self.withdrawn = true;
-                return timely.map(|()| false);
+                return timely.map(|()| Err(LoadOnlyReason::InvalidProof));
             }
             if evidence.id == prev.id {
                 proof_until = proof_until.min(until);
@@ -272,6 +351,12 @@ impl Clock {
         }
         self.proof = Some((evidence, proof_until));
         self.withdrawn = false;
-        timely.map(|()| now < proof_until)
+        timely.map(|()| {
+            if now < proof_until {
+                Ok(evidence)
+            } else {
+                Err(LoadOnlyReason::StaleProof)
+            }
+        })
     }
 }

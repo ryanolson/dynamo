@@ -30,7 +30,9 @@ fn sample(id: u64, now: u64) -> WorkerLoad {
 }
 
 fn read(clock: &mut Clock, load: &WorkerLoad, wall: u64) -> Option<bool> {
-    clock.read(load, wall, Instant::now(), Duration::ZERO, 100)
+    clock
+        .read(load, wall, Instant::now(), Duration::ZERO, 100)
+        .map(|proof| proof.is_ok())
 }
 
 #[tokio::test(start_paused = true)]
@@ -101,47 +103,101 @@ async fn regression_and_same_id_rewrites_do_not_change_an_accepted_load_or_proof
 
 #[test]
 fn a_load_is_a_lower_bound_in_one_generation() {
-    let mut load = sample(1, 100_000);
-    let cut = load.watermark;
-    assert!(covers(cut, &load));
-    assert!(covers(
-        Stamp {
-            revision: 11,
-            ..cut
-        },
-        &load
-    ));
-    assert!(!covers(Stamp { revision: 9, ..cut }, &load));
-    assert!(!covers(
+    use LoadOnlyReason::*;
+    let cut = sample(1, 100_000).watermark;
+    assert_eq!(check_index(cut, cut), Ok(()));
+    assert_eq!(
+        check_index(
+            Stamp {
+                revision: 11,
+                ..cut
+            },
+            cut
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        check_index(Stamp { revision: 9, ..cut }, cut),
+        Err(WatermarkAhead)
+    );
+    for other in [
         Stamp {
             attachment: 12,
             ..cut
         },
-        &load
-    ));
-    assert!(!covers(
         Stamp {
             generation: 2,
             ..cut
         },
-        &load
-    ));
-    assert!(!covers(
-        Stamp {
-            coverage: Coverage::Unknown,
-            ..cut
-        },
-        &load
-    ));
-    assert!(!covers(
         Stamp {
             scope: SourceKind::Prompts.scope(DEFAULT_BLOCK_SIZE),
             ..cut
         },
-        &load
-    ));
+    ] {
+        assert_eq!(check_index(other, cut), Err(IdentityMismatch));
+    }
+    assert_eq!(
+        check_index(
+            Stamp {
+                coverage: Coverage::Unknown,
+                ..cut
+            },
+            cut
+        ),
+        Err(InsufficientCoverage)
+    );
+    assert_eq!(
+        check_index(
+            cut,
+            Stamp {
+                coverage: Coverage::Complete,
+                ..cut
+            }
+        ),
+        Err(InsufficientCoverage)
+    );
+}
+
+#[test]
+fn a_source_that_retires_before_its_first_commit_can_still_report_load() {
+    let mut load = sample(1, 100_000);
+    load.healthy = false;
+    load.evidence = None;
+    load.watermark.generation = 0;
+    load.watermark.revision = 0;
+    load.watermark.coverage = Coverage::Unknown;
+    assert_eq!(
+        Clock::default().read(&load, 100_000, Instant::now(), Duration::ZERO, 100),
+        Some(Err(LoadOnlyReason::SourceUnhealthy)),
+    );
+    load.healthy = true;
+    assert_eq!(read(&mut Clock::default(), &load, 100_000), None);
+}
+
+#[test]
+fn usable_load_explains_why_the_cache_has_no_credit() {
+    use LoadOnlyReason::*;
+    let check = |load: WorkerLoad| {
+        Clock::default()
+            .read(&load, 100_000, Instant::now(), Duration::ZERO, 100)
+            .expect("fresh load")
+    };
+    let mut load = sample(1, 100_000);
+    assert_eq!(check(load.clone()), Ok(load.evidence.unwrap()));
     load.evidence.as_mut().unwrap().stamp.revision = 12;
-    assert!(!covers(cut, &load));
+    assert_eq!(check(load.clone()), Err(InvalidProof));
+    load.evidence.as_mut().unwrap().stamp = Stamp {
+        attachment: 17,
+        ..load.watermark
+    };
+    assert_eq!(check(load.clone()), Err(IdentityMismatch));
+    load.evidence.as_mut().unwrap().stamp = load.watermark;
+    load.evidence.as_mut().unwrap().captured_ms -= 1_900;
+    assert_eq!(check(load.clone()), Err(StaleProof));
+    load.evidence = None;
+    assert_eq!(check(load.clone()), Err(MissingProof));
+    load.healthy = false;
+    assert_eq!(check(load), Err(SourceUnhealthy));
 }
 
 #[tokio::test(start_paused = true)]

@@ -89,7 +89,7 @@ impl ResidentIndex {
         })
     }
 
-    pub(crate) fn retained(&self) -> usize {
+    pub(crate) fn retained_bytes(&self) -> usize {
         // Two nodes per row, including their Arc headers and allocator
         // padding. Count shared nodes in full in each retained version.
         size_of::<Self>() + 64 + self.size * 240
