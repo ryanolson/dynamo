@@ -3313,8 +3313,8 @@ dependencies = [
 
 [[package]]
 name = "gdl"
-version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=6db451a2fcf88039d049ccac9297989fc11dd3d1#6db451a2fcf88039d049ccac9297989fc11dd3d1"
+version = "0.2.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
 dependencies = [
  "futures",
  "gdl-macros",
@@ -3332,7 +3332,7 @@ dependencies = [
 [[package]]
 name = "gdl-attrs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=6db451a2fcf88039d049ccac9297989fc11dd3d1#6db451a2fcf88039d049ccac9297989fc11dd3d1"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
 dependencies = [
  "gdl-schema",
  "proc-macro2",
@@ -3342,7 +3342,7 @@ dependencies = [
 [[package]]
 name = "gdl-macros"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=6db451a2fcf88039d049ccac9297989fc11dd3d1#6db451a2fcf88039d049ccac9297989fc11dd3d1"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
 dependencies = [
  "gdl-attrs",
  "gdl-schema",
@@ -3353,8 +3353,8 @@ dependencies = [
 
 [[package]]
 name = "gdl-message"
-version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=6db451a2fcf88039d049ccac9297989fc11dd3d1#6db451a2fcf88039d049ccac9297989fc11dd3d1"
+version = "0.2.0"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
 dependencies = [
  "gdl-macros",
  "gdl-schema",
@@ -3366,7 +3366,7 @@ dependencies = [
 [[package]]
 name = "gdl-schema"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=6db451a2fcf88039d049ccac9297989fc11dd3d1#6db451a2fcf88039d049ccac9297989fc11dd3d1"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
 dependencies = [
  "serde",
 ]
