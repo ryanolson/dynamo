@@ -135,7 +135,10 @@ impl ResidentIndex {
             if restoring {
                 return Err(Error::node("duplicate image block"));
             }
-            if previous.block == block && previous.parent == parent {
+            // With no parent present, its retired birth and the detached
+            // marker in an image mean the same thing. Keep the child's
+            // birth so that its own links survive a repeated store.
+            if previous.block == block && (previous.parent == parent || parent == DETACHED) {
                 return Ok(());
             }
             self.remove(id);

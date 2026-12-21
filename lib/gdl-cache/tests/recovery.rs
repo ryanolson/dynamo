@@ -68,6 +68,51 @@ fn a_recreated_parent_cannot_restore_a_previously_evicted_link() {
 }
 
 #[test]
+fn repeating_a_detached_store_preserves_the_same_links_after_restore() {
+    let start = change(
+        1,
+        vec![
+            put(1, None, 11),
+            put(2, Some(1), 22),
+            put(3, Some(2), 33),
+            Edit::Remove(1),
+        ],
+    );
+    let mut publisher = ResidentStore.apply(&Arc::default(), &start).unwrap();
+    let mut reader = restore(publisher.clone());
+    let repeat = change(2, vec![put(2, Some(1), 22)]);
+    publisher = ResidentStore.apply(&publisher, &repeat).unwrap();
+    repeat.apply(&mut reader).unwrap();
+
+    for view in [publisher.as_ref(), &reader] {
+        let mut rows: Vec<_> = view.rows().collect();
+        rows.sort_by_key(|r| r.block.block_hash);
+        assert_eq!(
+            rows,
+            [
+                ResidentRow {
+                    block: row(2, Some(1), 22),
+                    detached: true
+                },
+                ResidentRow {
+                    block: row(3, Some(2), 33),
+                    detached: false
+                },
+            ]
+        );
+        assert_eq!(view.matched([11, 22, 33]), 0);
+    }
+
+    let relink = change(3, vec![put(1, None, 11), put(2, Some(1), 22)]);
+    publisher = ResidentStore.apply(&publisher, &relink).unwrap();
+    relink.apply(&mut reader).unwrap();
+    for view in [publisher.as_ref(), &reader] {
+        assert_eq!(view.matched([11, 22, 33]), 2);
+        assert!(!view.contains_path_to(row(3, Some(2), 33)));
+    }
+}
+
+#[test]
 fn siblings_with_the_same_local_hash_and_hidden_paths_survive_a_restore() {
     let start = change(
         1,
