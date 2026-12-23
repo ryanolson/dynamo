@@ -12,7 +12,7 @@ repository.workspace = true
 publish = false
 
 # Only the `gdl` crate, never gdl's runtime or code generator: they bring a
-# second velo from git. `tests/dependencies.rs` checks.
+# velo pin of their own. `tests/dependencies.rs` checks.
 [dependencies]
 anyhow = { workspace = true }
 async-trait = { workspace = true }

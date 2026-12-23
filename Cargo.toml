@@ -99,10 +99,10 @@ dynamo-sidecar-common = { path = "lib/sidecar/common", version = "1.7.0" }
 
 
 # velo
-velo = { version = "=0.21.0", default-features = false }
+velo = { git = "https://github.com/ai-dynamo/velo", rev = "3ae3bea2fb1f42f18a3d320e01265b76651d4334", default-features = false }
 
-# gdl's node traits, without its runtime, which takes velo from git rather
-# than the crates.io release above.
+# gdl's node traits, without its runtime. The velo commit above is the one
+# that gdl's runtime pins, so a program that links both has one velo.
 gdl = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "03af38d59bb83edbd25a5558fc4b4771dcd5824d" }
 
 # External dependencies

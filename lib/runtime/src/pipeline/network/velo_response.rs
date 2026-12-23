@@ -24,11 +24,10 @@ use tokio::sync::{OnceCell, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use velo::{
-    InstanceId, PeerInfo, Velo, WorkerAddress,
-    streaming::{
-        AnchorConfig, AutoFlush, FlushPolicy, MuxConfig, StreamAnchor, StreamAnchorHandle,
-        StreamController, StreamFrame, StreamSender, control::StreamOpenTicket,
-    },
+    InstanceId, PeerInfo, StreamAnchor, StreamAnchorHandle, StreamController, StreamError,
+    StreamFrame, StreamOpenTicket, StreamSender, Velo, WorkerAddress,
+    observability::VeloMetrics,
+    streaming::{AnchorConfig, AutoFlush, FlushPolicy, MuxConfig},
 };
 
 use super::{
@@ -50,10 +49,10 @@ const VERSION: u32 = 4;
 static PROCESS_SERVICES: LazyLock<
     tokio::sync::Mutex<HashMap<Option<tokio::runtime::Id>, Weak<SharedService>>>,
 > = LazyLock::new(Default::default);
-static PROCESS_METRICS: LazyLock<(crate::MetricsRegistry, Arc<velo::VeloMetrics>)> =
+static PROCESS_METRICS: LazyLock<(crate::MetricsRegistry, Arc<VeloMetrics>)> =
     LazyLock::new(|| {
         let registry = crate::MetricsRegistry::new();
-        let metrics = velo::VeloMetrics::register(&registry.prometheus_registry.read().unwrap())
+        let metrics = VeloMetrics::register(&registry.prometheus_registry.read().unwrap())
             .expect("register Velo response metrics");
         (registry, Arc::new(metrics))
     });
@@ -124,6 +123,7 @@ fn response_mux_config() -> Result<MuxConfig> {
         flush_policy: FlushPolicy::Auto(AutoFlush {
             on_admission: batch_ms == 0,
             max_linger: (batch_ms != 0).then(|| Duration::from_millis(batch_ms)),
+            ..Default::default()
         }),
         ..Default::default()
     })
@@ -574,13 +574,10 @@ impl VeloResponseService {
         );
         // Item 0 is the JSON prologue; later items are response data. The
         // ticket carries the heartbeat interval to the worker.
-        let anchor = self
-            .velo
-            .anchor_manager()
-            .create_anchor_with_config::<Bytes>(AnchorConfig {
-                heartbeat_interval: Some(self.heartbeat),
-                ..Default::default()
-            });
+        let anchor = self.velo.create_anchor_with_config::<Bytes>(AnchorConfig {
+            heartbeat_interval: Some(self.heartbeat),
+            ..Default::default()
+        });
         let ticket = self
             .velo
             .prebind_anchor(anchor.handle())
@@ -661,7 +658,7 @@ impl VeloResponseService {
                         return;
                     }
                 }
-                Some(Err(velo::streaming::StreamError::SenderError(error))) => {
+                Some(Err(StreamError::SenderError(error))) => {
                     // The worker opened the stream only to report why it cannot serve it.
                     tracing::debug!(context_id = %context.id(), %error, "Velo response worker reported a setup error");
                     let _ = tx.send(Err(StreamPrologueError::from_message(error)));
@@ -930,7 +927,7 @@ impl Drop for ResponseLease {
     }
 }
 
-fn first_kind(frame: &Option<Result<StreamFrame<Bytes>, velo::streaming::StreamError>>) -> String {
+fn first_kind(frame: &Option<Result<StreamFrame<Bytes>, StreamError>>) -> String {
     match frame {
         None => "closed".into(),
         Some(Err(error)) => error.to_string(),
@@ -1050,7 +1047,9 @@ mod tests {
                     config.flush_policy,
                     FlushPolicy::Auto(AutoFlush {
                         on_admission,
-                        max_linger
+                        max_linger,
+                        on_complete: false,
+                        at_bytes: None,
                     })
                 );
             });
@@ -1645,7 +1644,7 @@ mod tests {
         assert!(receiver.rx.next().await.unwrap().is_ok());
         consumer
             .velo
-            .graceful_shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(1)))
+            .shutdown(velo::ShutdownPolicy::Timeout(Duration::from_secs(1)))
             .await;
         tokio::time::timeout(Duration::from_secs(30), engine.killed())
             .await
