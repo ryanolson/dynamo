@@ -4213,7 +4213,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "velo"
 version = "0.23.0"
-source = "git+https://github.com/ai-dynamo/velo?rev=3ae3bea2fb1f42f18a3d320e01265b76651d4334#3ae3bea2fb1f42f18a3d320e01265b76651d4334"
+source = "git+https://github.com/ai-dynamo/velo?rev=429d98556875de3e3f06ac011717a68325f1bfd9#429d98556875de3e3f06ac011717a68325f1bfd9"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -4243,7 +4243,7 @@ dependencies = [
 [[package]]
 name = "velo-ext"
 version = "0.6.0"
-source = "git+https://github.com/ai-dynamo/velo?rev=3ae3bea2fb1f42f18a3d320e01265b76651d4334#3ae3bea2fb1f42f18a3d320e01265b76651d4334"
+source = "git+https://github.com/ai-dynamo/velo?rev=429d98556875de3e3f06ac011717a68325f1bfd9#429d98556875de3e3f06ac011717a68325f1bfd9"
 dependencies = [
  "anyhow",
  "bytes",

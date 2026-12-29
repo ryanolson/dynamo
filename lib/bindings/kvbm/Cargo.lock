@@ -3021,7 +3021,7 @@ dependencies = [
 [[package]]
 name = "gdl"
 version = "0.2.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=94153526aa5e43b58cab465a19559154995f5a58#94153526aa5e43b58cab465a19559154995f5a58"
 dependencies = [
  "futures",
  "gdl-macros",
@@ -3039,7 +3039,7 @@ dependencies = [
 [[package]]
 name = "gdl-attrs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=94153526aa5e43b58cab465a19559154995f5a58#94153526aa5e43b58cab465a19559154995f5a58"
 dependencies = [
  "gdl-schema",
  "proc-macro2",
@@ -3049,7 +3049,7 @@ dependencies = [
 [[package]]
 name = "gdl-macros"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=94153526aa5e43b58cab465a19559154995f5a58#94153526aa5e43b58cab465a19559154995f5a58"
 dependencies = [
  "gdl-attrs",
  "gdl-schema",
@@ -3061,7 +3061,7 @@ dependencies = [
 [[package]]
 name = "gdl-message"
 version = "0.2.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=94153526aa5e43b58cab465a19559154995f5a58#94153526aa5e43b58cab465a19559154995f5a58"
 dependencies = [
  "gdl-macros",
  "gdl-schema",
@@ -3073,7 +3073,7 @@ dependencies = [
 [[package]]
 name = "gdl-schema"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=03af38d59bb83edbd25a5558fc4b4771dcd5824d#03af38d59bb83edbd25a5558fc4b4771dcd5824d"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=94153526aa5e43b58cab465a19559154995f5a58#94153526aa5e43b58cab465a19559154995f5a58"
 dependencies = [
  "serde",
 ]
@@ -9028,7 +9028,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 [[package]]
 name = "velo"
 version = "0.23.0"
-source = "git+https://github.com/ai-dynamo/velo?rev=3ae3bea2fb1f42f18a3d320e01265b76651d4334#3ae3bea2fb1f42f18a3d320e01265b76651d4334"
+source = "git+https://github.com/ai-dynamo/velo?rev=429d98556875de3e3f06ac011717a68325f1bfd9#429d98556875de3e3f06ac011717a68325f1bfd9"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -9058,7 +9058,7 @@ dependencies = [
 [[package]]
 name = "velo-ext"
 version = "0.6.0"
-source = "git+https://github.com/ai-dynamo/velo?rev=3ae3bea2fb1f42f18a3d320e01265b76651d4334#3ae3bea2fb1f42f18a3d320e01265b76651d4334"
+source = "git+https://github.com/ai-dynamo/velo?rev=429d98556875de3e3f06ac011717a68325f1bfd9#429d98556875de3e3f06ac011717a68325f1bfd9"
 dependencies = [
  "anyhow",
  "bytes",
