@@ -103,7 +103,7 @@ velo = { git = "https://github.com/ai-dynamo/velo", rev = "429d98556875de3e3f06a
 
 # gdl's node traits, without its runtime. The velo commit above is the one
 # that gdl's runtime pins, so a program that links both has one velo.
-gdl = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "94153526aa5e43b58cab465a19559154995f5a58" }
+gdl = { git = "ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git", rev = "3bb90fedc7ee608f5aaa04f69f21650cb170379a" }
 
 # External dependencies
 anyhow = { version = "1" }
