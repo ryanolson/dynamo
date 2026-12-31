@@ -3973,7 +3973,7 @@ dependencies = [
 [[package]]
 name = "gdl"
 version = "0.2.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=3bb90fedc7ee608f5aaa04f69f21650cb170379a#3bb90fedc7ee608f5aaa04f69f21650cb170379a"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=ec6f95cb36af343e562b583a98117bcbcff08e11#ec6f95cb36af343e562b583a98117bcbcff08e11"
 dependencies = [
  "futures",
  "gdl-macros",
@@ -3991,7 +3991,7 @@ dependencies = [
 [[package]]
 name = "gdl-attrs"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=3bb90fedc7ee608f5aaa04f69f21650cb170379a#3bb90fedc7ee608f5aaa04f69f21650cb170379a"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=ec6f95cb36af343e562b583a98117bcbcff08e11#ec6f95cb36af343e562b583a98117bcbcff08e11"
 dependencies = [
  "gdl-schema",
  "proc-macro2",
@@ -4001,7 +4001,7 @@ dependencies = [
 [[package]]
 name = "gdl-macros"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=3bb90fedc7ee608f5aaa04f69f21650cb170379a#3bb90fedc7ee608f5aaa04f69f21650cb170379a"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=ec6f95cb36af343e562b583a98117bcbcff08e11#ec6f95cb36af343e562b583a98117bcbcff08e11"
 dependencies = [
  "gdl-attrs",
  "gdl-schema",
@@ -4013,7 +4013,7 @@ dependencies = [
 [[package]]
 name = "gdl-message"
 version = "0.2.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=3bb90fedc7ee608f5aaa04f69f21650cb170379a#3bb90fedc7ee608f5aaa04f69f21650cb170379a"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=ec6f95cb36af343e562b583a98117bcbcff08e11#ec6f95cb36af343e562b583a98117bcbcff08e11"
 dependencies = [
  "gdl-macros",
  "gdl-schema",
@@ -4025,7 +4025,7 @@ dependencies = [
 [[package]]
 name = "gdl-schema"
 version = "0.1.0"
-source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=3bb90fedc7ee608f5aaa04f69f21650cb170379a#3bb90fedc7ee608f5aaa04f69f21650cb170379a"
+source = "git+ssh://git@github.com/NVIDIA-dev/dynamo-gdl.git?rev=ec6f95cb36af343e562b583a98117bcbcff08e11#ec6f95cb36af343e562b583a98117bcbcff08e11"
 dependencies = [
  "serde",
 ]
